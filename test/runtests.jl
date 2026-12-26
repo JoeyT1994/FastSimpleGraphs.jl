@@ -42,6 +42,10 @@ function is_proper_coloring(g, layers, es = collect(edges(g)))
     return length(seen) == length(es) && all(e -> (src(e), dst(e)) in seen, es)
 end
 
+# At testset scope Julia 1.10 boxes the returned view. Measure in a
+# specialized function and keep the lookup observable to the optimizer.
+neighbor_allocations(g, v) = @allocated Base.donotdelete(neighbors(g, v))
+
 struct Wrapped{V} <: AbstractGraph{V}
     inner::Graph{V}
 end
@@ -267,7 +271,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test neighbors(chain(3), 2)[2] == 3 && eltype(neighbors(chain(3), 2)) == Int
         @test_throws BoundsError neighbors(chain(3), 2)[3]
         @test_throws BoundsError neighbor_indices(chain(3), 2)[0]
-        @test @allocated(neighbors(hub, 0)) == 0
+        @test neighbor_allocations(hub, 0) == 0
     end
 
     @testset "hashing and broadcasting" begin
