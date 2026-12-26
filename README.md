@@ -48,6 +48,9 @@ are addressing their vertices by `(i, j)` name here. Graphs.jl uses integers.
 | `has_edge` on every edge | 22 (0.6×) | 144 (4×) | 44 (1.1×) | 37 |
 | `neighbors` of every vertex | 0.7 (0.15×) | 58 (12×) | 188 (40×) | 4.7 |
 
+[benchmark/run.jl](benchmark/run.jl) times these and the other operations that tensor network
+codes lean on, for this package alone.
+
 SimpleGraphs.jl is timed with its cache of earlier results switched off.
 
 The algorithms are faster because they are written for unweighted, undirected graphs only.
@@ -70,9 +73,12 @@ wins when a loop does nothing but look up integer vertices.
 
 Graphs are undirected, unweighted and without self-loops.
 
-A lookup by name costs a hash. Every algorithm in the package avoids it by working on vertex
+A lookup by name costs a hash, or an array read on a lattice. Every algorithm in the package avoids it by working on vertex
 positions internally, and your own hot loops can do the same with `vertex_index(g, v)` and
 `neighbor_indices(g, i)`.
+
+A modification that throws, for instance on a self-loop, leaves the graph as it was, and its
+arguments may be read off the graph itself: `remove_edges!(g, edges(g))` is fine.
 
 A type that wraps a `Graph` gets all of the queries by subtyping `AbstractGraph` and defining
 `FastSimpleGraphs.graph(x)`.

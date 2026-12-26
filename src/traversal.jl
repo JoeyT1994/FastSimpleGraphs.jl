@@ -74,12 +74,22 @@ function connected_components(g::Graph{V}) where {V}
     return components
 end
 
+"""
+    is_connected(g)
+
+Whether every vertex of `g` can be reached from every other. False for a graph with no vertices.
+"""
 function is_connected(g::Graph)
     n = nvertices(g)
     (n == 0 || g.nedges < n - 1) && return false
     return length(_bfs!(fill(-1, n), Int[], g.adj, 1)) == n
 end
 
+"""
+    is_tree(g)
+
+Whether `g` is connected and has no loops.
+"""
 is_tree(g::Graph) = g.nedges == nvertices(g) - 1 && is_connected(g)
 
 # Eccentricity of every vertex, `typemax(Int)` on a disconnected graph.
@@ -113,9 +123,25 @@ The eccentricity of each vertex, in the order of `vertices(g)`.
 """
 eccentricities(g::Graph) = _eccentricities(g.adj)
 
+"""
+    radius(g)
+
+The smallest eccentricity of a vertex, `typemax(Int)` on a disconnected graph.
+"""
 radius(g::Graph) = minimum(_eccentricities(g.adj))
+
+"""
+    diameter(g)
+
+The largest distance between two vertices, `typemax(Int)` on a disconnected graph.
+"""
 diameter(g::Graph) = maximum(_eccentricities(g.adj))
 
+"""
+    periphery(g)
+
+The vertices of largest eccentricity.
+"""
 function periphery(g::Graph)
     ecc = _eccentricities(g.adj)
     return g.names[findall(==(maximum(ecc; init = 0)), ecc)]

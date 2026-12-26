@@ -6,7 +6,16 @@ has to define [`graph`](@ref) to get every query in this package.
 """
 abstract type AbstractGraph{V} end
 
+"""
+    AbstractEdge{V}
+
+Supertype of [`Edge`](@ref) and [`PartitionEdge`](@ref).
+"""
 abstract type AbstractEdge{V} end
+
+# graphs and edges are scalars in a broadcast: `has_vertex.(g, vs)`
+Base.broadcastable(g::AbstractGraph) = Ref(g)
+Base.broadcastable(e::AbstractEdge) = Ref(e)
 
 """
     Edge(src, dst)
@@ -27,9 +36,19 @@ Edge{V}(e::Edge) where {V} = Edge{V}(e.src, e.dst)
 Base.convert(::Type{Edge{V}}, e::Edge) where {V} = Edge{V}(e)
 Base.convert(::Type{Edge{V}}, e::Edge{V}) where {V} = e
 
+"""
+    src(e)
+
+The vertex the edge `e` leaves.
+"""
 src(e::Edge) = e.src
+
+"""
+    dst(e)
+
+The vertex the edge `e` enters.
+"""
 dst(e::Edge) = e.dst
-vertextype(::Edge{V}) where {V} = V
 Base.reverse(e::Edge{V}) where {V} = Edge{V}(e.dst, e.src)
 Base.Pair(e::Edge) = e.src => e.dst
 Base.:(==)(a::Edge, b::Edge) = a.src == b.src && a.dst == b.dst
@@ -151,16 +170,52 @@ function Base.:(==)(g::Graph, h::Graph)
     return true
 end
 
+# Equal graphs hash alike, whatever the order of their vertices. As with an array, do not modify a
+# graph that is the key of a dictionary.
+function Base.hash(g::Graph, h::UInt)
+    hashes = map(hash, g.names)
+    total = UInt(0)
+    for (i, a) in enumerate(g.adj)
+        total += hash(hashes[i])
+        for j in a
+            j > i && (total += hash(minmax(hashes[i], hashes[j])))
+        end
+    end
+    return hash(total, hash(:Graph, h))
+end
+
 function Base.show(io::IO, g::Graph{V}) where {V}
     return print(io, "Graph{", V, "} with ", nvertices(g), " vertices and ", g.nedges, " edges")
 end
 
-vertextype(::AbstractGraph{V}) where {V} = V
-vertextype(::Type{<:AbstractGraph{V}}) where {V} = V
+"""
+    vertextype(x)
+
+The type of the vertices of a graph or an edge, given itself or its type.
+"""
+vertextype(::Union{AbstractGraph{V}, AbstractEdge{V}}) where {V} = V
+vertextype(::Type{<:Union{AbstractGraph{V}, AbstractEdge{V}}}) where {V} = V
+
+"""
+    edgetype(g)
+
+The type of the edges of a graph, given itself or its type.
+"""
 edgetype(::AbstractGraph{V}) where {V} = Edge{V}
 edgetype(::Type{<:AbstractGraph{V}}) where {V} = Edge{V}
 
+"""
+    nvertices(g)
+
+The number of vertices of `g`.
+"""
 nvertices(g::Graph) = length(g.names)
+
+"""
+    nedges(g)
+
+The number of edges of `g`.
+"""
 nedges(g::Graph) = g.nedges
 
 #
@@ -278,6 +333,11 @@ Positions are stable until a vertex is removed.
     return i
 end
 
+"""
+    has_vertex(g, v)
+
+Whether `v` is a vertex of `g`.
+"""
 @inline has_vertex(g::Graph, v) = _code(g, v) != 0
 
 """
@@ -369,6 +429,12 @@ end
     return false
 end
 
+"""
+    has_edge(g, u, v)
+    has_edge(g, e)
+
+Whether `g` joins `u` and `v`, in either direction. False if one of them is not in the graph.
+"""
 @inline function has_edge(g::Graph, u, v)
     i, j = _code(g, u), _code(g, v)
     (i == 0 || j == 0) && return false
@@ -376,13 +442,13 @@ end
 end
 @inline has_edge(g::Graph, e::Union{Edge, Pair}) = has_edge(g, _endpoints(e)...)
 
+# The adjacency lists only hold valid positions, so the view need not check them.
 """
     neighbors(g, v)
 
 The neighbours of `v`, as a view into the graph. Do not hold on to it across a modification of
 the graph.
 """
-# the adjacency lists only hold valid positions, so the view need not check them
 @inline neighbors(g::Graph, v) = SubArray(g.names, (g.adj[vertex_index(g, v)],))
 
 """
@@ -402,8 +468,18 @@ The result is the graph's own storage: do not modify it.
 """
 Base.@propagate_inbounds neighbor_indices(g::Graph, i::Integer) = g.adj[i]
 
+"""
+    degree(g, v)
+
+The number of neighbours of `v`.
+"""
 @inline degree(g::Graph, v) = length(g.adj[vertex_index(g, v)])
 
+"""
+    is_leaf(g, v)
+
+Whether `v` has exactly one neighbour.
+"""
 is_leaf(g::Graph, v) = degree(g, v) == 1
 
 """
@@ -446,11 +522,12 @@ The edges with exactly one end in `vs`, pointing out of `vs` (`:out`) or into it
 function boundary_edges(g::Graph{V}, vs; dir = :out) where {V}
     dir in (:out, :in) || throw(ArgumentError("dir = $dir not supported"))
     names = g.names
-    inside = unique!(Int[vertex_index(g, v) for v in vs])
-    isin = length(inside) <= 16 ? inside : Set(inside)
+    inside = _distinct_codes(g, vs)
+    isin = falses(nvertices(g))
+    isin[inside] .= true
     es = Edge{V}[]
-    for i in inside, j in g.adj[i]
-        j in isin && continue
+    @inbounds for i in inside, j in g.adj[i]
+        isin[j] && continue
         push!(es, dir === :out ? Edge{V}(names[i], names[j]) : Edge{V}(names[j], names[i]))
     end
     return es
@@ -474,45 +551,86 @@ function _delete_sorted!(a::Vector{Int}, j::Int)
     return true
 end
 
+# The code of `v`, which is added if missing.
+@inline function _code!(g::Graph, v)
+    i = _code(g, v)
+    return i == 0 ? _new_code!(g, v) : i
+end
+function _new_code!(g::Graph{V}, v) where {V}
+    name = convert(V, v)
+    if name !== v
+        # the conversion may round `v` to a name that is taken
+        i = _code(g, name)
+        i == 0 || return i
+    end
+    push!(g.names, name)
+    push!(g.adj, Int[])
+    i = length(g.names)
+    g.codes[name] = i
+    _dense_add!(g, name, i)
+    return i
+end
+
+# Undo the addition of the vertices after the first `n`, which must have no edges yet.
+function _drop_new_vertices!(g::Graph, n::Int)
+    while length(g.names) > n
+        name = pop!(g.names)
+        pop!(g.adj)
+        delete!(g.codes, name)
+        _dense_set!(g, name, 0)
+    end
+    return g
+end
+
+# A collection that is safe to loop over while a graph is modified: `vertices(g)`, `edges(g)`,
+# `neighbors(g, v)` and generators over them all read the graph as they go.
+_detached(xs::Union{Array, Tuple, AbstractRange}) = xs
+_detached(xs) = collect(xs)
+
 """
     add_vertex!(g, v)
 
 Add the vertex `v` to `g`, if it is not already there.
 """
-function add_vertex!(g::Graph{V}, v) where {V}
-    _code(g, v) == 0 || return g
-    name = convert(V, v)
-    push!(g.names, name)
-    push!(g.adj, Int[])
-    g.codes[name] = length(g.names)
-    _dense_add!(g, name, length(g.names))
+function add_vertex!(g::Graph, v)
+    _code!(g, v)
     return g
 end
 
+"""
+    add_vertices!(g, vs)
+
+Add each of the vertices `vs` that is not already in `g`.
+"""
 function add_vertices!(g::Graph, vs)
-    for v in vs
-        add_vertex!(g, v)
+    n = nvertices(g)
+    try
+        for v in _detached(vs)
+            add_vertex!(g, v)
+        end
+    catch
+        _drop_new_vertices!(g, n)
+        rethrow()
     end
     return g
-end
-
-# The code of `v`, which is added if missing.
-@inline function _code!(g::Graph, v)
-    i = _code(g, v)
-    i == 0 || return i
-    add_vertex!(g, v)
-    return length(g.names)
 end
 
 """
     add_edge!(g, u, v)
     add_edge!(g, u => v)
 
-Add the edge between `u` and `v`, along with either vertex if it is missing.
+Add the edge between `u` and `v`, along with either vertex if it is missing. A self-loop is an
+error, and leaves `g` as it was.
 """
-function add_edge!(g::Graph, u, v)
-    i, j = _code!(g, u), _code!(g, v)
-    i == j && throw(ArgumentError("self-loops are not supported: $(repr(u))"))
+function add_edge!(g::Graph{V}, u, v) where {V}
+    i, j = _code(g, u), _code(g, v)
+    if i == 0 || j == 0
+        # settle both names before touching the graph
+        a, b = convert(V, u), convert(V, v)
+        isequal(a, b) && _self_loop(u)
+        i, j = _code!(g, a), _code!(g, b)
+    end
+    i == j && _self_loop(u)
     if _insert_sorted!(g.adj[i], j)
         _insert_sorted!(g.adj[j], i)
         g.nedges += 1
@@ -525,31 +643,52 @@ add_edge!(g::Graph, e::Union{Edge, Pair}) = add_edge!(g, _endpoints(e)...)
     add_edges!(g, es)
 
 Add many edges at once. Each touched adjacency list is sorted a single time, so this is the
-way to build a graph with high-degree vertices.
+way to build a graph with high-degree vertices. If any of the edges is a self-loop, none is added.
 """
 function add_edges!(g::Graph, es)
+    n = nvertices(g)
+    ends = Int[]        # the codes of both ends of each edge in turn
+    try
+        _edge_ends!(ends, g, _detached(es))
+    catch
+        _drop_new_vertices!(g, n)
+        rethrow()
+    end
     adj = g.adj
-    touched = Int[]
+    @inbounds for k in 1:2:length(ends)
+        i, j = ends[k], ends[k + 1]
+        push!(adj[i], j)
+        push!(adj[j], i)
+    end
+    added = length(ends)
+    touched = length(ends) < nvertices(g) ? unique!(sort!(ends)) : eachindex(adj)
+    for i in touched
+        a = adj[i]
+        issorted(a; lt = <=) && continue
+        before = length(a)
+        unique!(sort!(a))
+        added -= before - length(a)
+    end
+    g.nedges += added >> 1
+    return g
+end
+function _edge_ends!(ends, g::Graph, es)
     for e in es
         u, v = _endpoints(e)
         i, j = _code!(g, u), _code!(g, v)
-        i == j && throw(ArgumentError("self-loops are not supported: $(repr(u))"))
-        push!(adj[i], j)
-        push!(adj[j], i)
-        push!(touched, i, j)
+        i == j && _self_loop(u)
+        push!(ends, i, j)
     end
-    npushed = length(touched)
-    unique!(sort!(touched))
-    for i in touched
-        a = adj[i]
-        n0 = length(a)
-        unique!(sort!(a))
-        npushed -= n0 - length(a)
-    end
-    g.nedges += npushed >> 1
-    return g
+    return ends
 end
+@noinline _self_loop(v) = throw(ArgumentError("self-loops are not supported: $(repr(v))"))
 
+"""
+    remove_edge!(g, u, v)
+    remove_edge!(g, e)
+
+Remove the edge between `u` and `v`, if there is one. The vertices stay.
+"""
 function remove_edge!(g::Graph, u, v)
     i, j = _code(g, u), _code(g, v)
     (i == 0 || j == 0) && return g
@@ -561,8 +700,13 @@ function remove_edge!(g::Graph, u, v)
 end
 remove_edge!(g::Graph, e::Union{Edge, Pair}) = remove_edge!(g, _endpoints(e)...)
 
+"""
+    remove_edges!(g, es)
+
+Remove each of the edges `es` that is in `g`.
+"""
 function remove_edges!(g::Graph, es)
-    for e in es
+    for e in _detached(es)
         remove_edge!(g, e)
     end
     return g
@@ -599,24 +743,34 @@ function remove_vertex!(g::Graph, v)
     return g
 end
 
+"""
+    remove_vertices!(g, vs)
+
+Remove the vertices `vs` and their edges. If any of them is not in `g`, none is removed.
+"""
 function remove_vertices!(g::Graph, vs)
-    for v in vs
+    for v in g.names[_distinct_codes(g, vs)]
         remove_vertex!(g, v)
     end
     return g
 end
 
+# The codes of the vertices `vs`, less any repeats.
+_distinct_codes(g::Graph, vs) = unique!(Int[vertex_index(g, v) for v in vs])
+
 """
     merge_vertices!(g, vs; merged_vertex = first(vs))
 
-Contract the vertices `vs` into the single vertex `merged_vertex`.
+Contract the vertices `vs` into the single vertex `merged_vertex`, which is added if it is not
+in `g` yet.
 """
 function merge_vertices!(g::Graph, vs; merged_vertex = first(vs))
+    merging = g.names[_distinct_codes(g, vs)]
     add_vertex!(g, merged_vertex)
-    for v in vs
-        v == merged_vertex && continue
+    for v in merging
+        isequal(v, merged_vertex) && continue
         for w in collect(neighbors(g, v))
-            w == merged_vertex || add_edge!(g, merged_vertex, w)
+            isequal(w, merged_vertex) || add_edge!(g, merged_vertex, w)
         end
         remove_vertex!(g, v)
     end
@@ -624,6 +778,13 @@ function merge_vertices!(g::Graph, vs; merged_vertex = first(vs))
 end
 
 # Non-mutating counterparts
+for f in (
+        :add_vertex, :add_vertices, :remove_vertex, :remove_vertices, :add_edge, :add_edges,
+        :remove_edge, :remove_edges, :merge_vertices,
+    )
+    mutating = Symbol(f, :!)
+    @eval @doc $("    $f(g, args...)\n\nA modified copy of `g`: see [`$mutating`](@ref).") $f
+end
 add_vertex(g::Graph, v) = add_vertex!(copy(g), v)
 add_vertices(g::Graph, vs) = add_vertices!(copy(g), vs)
 remove_vertex(g::Graph, v) = remove_vertex!(copy(g), v)
@@ -676,7 +837,7 @@ end
 The subgraph of `g` induced by the vertices `vs`, which keep the order they are given in.
 """
 function subgraph(g::Graph, vs)
-    kept = unique!(Int[vertex_index(g, v) for v in vs])
+    kept = _distinct_codes(g, vs)
     return _induced(g.names, g.adj, kept, zeros(Int, nvertices(g)))
 end
 

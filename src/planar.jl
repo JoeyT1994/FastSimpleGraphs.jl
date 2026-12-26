@@ -19,8 +19,26 @@ struct PlanarEmbedding{V, G <: AbstractGraph{V}}
 end
 
 graph(emb::PlanarEmbedding) = emb.graph
+
+"""
+    positions(emb)
+
+The dictionary `vertex => (x, y)` of the drawing.
+"""
 positions(emb::PlanarEmbedding) = emb.positions
+
+"""
+    faces(emb)
+
+The inner faces, each as a counterclockwise walk of vertices.
+"""
 faces(emb::PlanarEmbedding) = emb.faces
+
+"""
+    outer_face(emb)
+
+The clockwise walk of vertices around the outer face.
+"""
 outer_face(emb::PlanarEmbedding) = emb.outer
 
 # Positions of the vertices in the order of `names`: read off the names themselves when none are

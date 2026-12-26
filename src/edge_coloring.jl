@@ -174,7 +174,8 @@ end
     edge_coloring(g, es)
     edge_coloring(g, es, k)
 
-Group the edges of `g`, or just the edges `es`, into layers of disjoint edges. With no `k`,
+Group the edges of `g`, or just the edges `es`, into layers of disjoint edges. An edge repeated in
+`es`, in either direction, is coloured once. With no `k`,
 use as few layers as found: the largest degree Δ, or else Δ + 1. A bipartite graph always gets
 Δ layers, and for other graphs the result can be one more than the minimum.
 
@@ -204,7 +205,8 @@ function _edge_endpoints(g::Graph, es)
         (i != 0 && j != 0 && _has_edge(g.adj, i, j)) || throw(ArgumentError("edge $e is not in the graph"))
         push!(endpoints, (i, j))
     end
-    return endpoints
+    # a repeat, in either direction, is the same edge
+    return unique!(e -> minmax(e...), endpoints)
 end
 
 function _edge_coloring(g::Graph, endpoints, requested)
