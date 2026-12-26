@@ -1,26 +1,33 @@
 function _grid(names::Vector, dims::NTuple{N, Int}, periodic::Bool) where {N}
     all(>=(0), dims) || throw(ArgumentError("grid dimensions must be non-negative"))
-    adj = [Int[] for _ in 1:prod(dims)]
-    linear = LinearIndices(dims)
-    stride = 1
-    for d in 1:N
-        len = dims[d]
-        for I in CartesianIndices(dims)
-            i = linear[I]
-            if I[d] < len
-                j = i + stride
-            elseif periodic && len > 2
-                j = i - (len - 1) * stride
-            else
-                continue
-            end
-            push!(adj[i], j)
-            push!(adj[j], i)
+    n = prod(dims)
+    strides = ntuple(d -> prod(dims[1:(d - 1)]; init = 1), Val(N))
+    slots, store = Vector{Slot}(undef, n), Vector{Int}(undef, 2 * N * n)
+    adj = Adjacency(slots, store, 0)
+    i, next = 0, 1
+    @inbounds for I in CartesianIndices(dims)
+        i += 1
+        first = next
+        # in increasing order, if it were not for the periodic neighbours
+        for d in N:-1:1
+            I[d] > 1 && (store[next] = i - strides[d]; next += 1)
         end
-        stride *= len
+        for d in 1:N
+            I[d] < dims[d] && (store[next] = i + strides[d]; next += 1)
+        end
+        if periodic
+            for d in 1:N
+                dims[d] > 2 || continue
+                wrap = (dims[d] - 1) * strides[d]
+                I[d] == 1 && (store[next] = i + wrap; next += 1)
+                I[d] == dims[d] && (store[next] = i - wrap; next += 1)
+            end
+        end
+        slots[i] = Slot(first, next - first, next - first)
+        periodic && _sort_unique!(adj, i)
     end
-    foreach(sort!, adj)
-    return _from_adjacency(names, adj)
+    resize!(store, next - 1)
+    return _graph(names, adj, (next - 1) >> 1)
 end
 
 """

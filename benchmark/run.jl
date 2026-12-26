@@ -7,28 +7,7 @@ using FastSimpleGraphs
 using Printf
 using Random
 
-function elapsed(f, repeats)
-    start = time_ns()
-    for _ in 1:repeats
-        f()
-    end
-    return (time_ns() - start) / repeats
-end
-
-function measure(f; budget = 0.5)
-    f()
-    bytes = @allocated f()
-    # repeat quick calls within one sample, so that the clock resolves them
-    repeats = 1
-    while repeats * elapsed(f, repeats) < 1.0e5
-        repeats *= 2
-    end
-    best, start = Inf, time()
-    while time() - start < budget
-        best = min(best, elapsed(f, repeats))
-    end
-    return best / 1000, bytes / 1024
-end
+include("measure.jl")
 
 function random_graph(n, m)
     rng = MersenneTwister(1)
@@ -41,7 +20,11 @@ function random_graph(n, m)
 end
 
 function count_edges(g, es)
-    return count(e -> has_edge(g, src(e), dst(e)), es)
+    total = 0
+    for e in es
+        total += has_edge(g, src(e), dst(e))
+    end
+    return total
 end
 function sum_neighbors(g, vs)
     total = 0
@@ -72,7 +55,8 @@ function benchmarks()
         "grid 40×40, build from edges" => () -> Graph(vs, es),
         "grid 40×40, build edge by edge" => () -> (h = Graph{Tuple{Int, Int}}(); foreach(e -> add_edge!(h, e), es); h),
         "copy" => () -> copy(g),
-        "== on a copy" => (h = copy(g); () -> g == h),
+        "== on a copy" => (twin = copy(g); () -> g == twin),
+        "== in another order" => (shuffled = subgraph(g, reverse(vs)); () -> g == shuffled),
         "has_edge, every edge" => () -> count_edges(g, es),
         "neighbors, every vertex" => () -> sum_neighbors(g, vs),
         "has_vertex, string names" => () -> count(v -> has_vertex(named, v), named_vs),

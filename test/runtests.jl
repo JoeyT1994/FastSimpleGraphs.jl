@@ -173,8 +173,15 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         all(issorted(a; lt = <=) for a in g.adj) || return false
         all(insorted(i, g.adj[j]) for (i, a) in enumerate(g.adj) for j in a) || return false
         sum(length, g.adj; init = 0) == 2 * nedges(g) || return false
-        length(g.codes) == length(g.adj) == nvertices(g) || return false
-        return all(vertex_index(g, v) == g.codes[v] == i for (i, v) in enumerate(vertices(g)))
+        length(g.adj) == nvertices(g) || return false
+        # no two lists share storage, and the unused rest is accounted for
+        owned = Int[k for s in g.adj.slots for k in s.first:(s.first + s.cap - 1)]
+        (allunique(owned) && all(in(eachindex(g.adj.store)), owned)) || return false
+        length(g.adj.store) == length(owned) + g.adj.unused || return false
+        # one index is in use, and holds exactly the vertices
+        d = g.dense
+        (d.active ? isempty(g.codes) && count(!=(0), d.table) == nvertices(g) : length(g.codes) == nvertices(g)) || return false
+        return all(vertex_index(g, v) == i for (i, v) in enumerate(vertices(g)))
     end
 
     @testset "failed and self-referential modification" begin
@@ -223,6 +230,46 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         end
     end
 
+    @testset "adjacency storage" begin
+        # against a plain set of edges, through growth, removal and repacking
+        rng = MersenneTwister(9)
+        for names in (1:60, string.(1:60), [(i, j, k, l, m) for i in 1:2 for j in 1:2 for k in 1:3 for l in 1:1 for m in 1:5])
+            g = Graph(names)
+            reference = Set{Set{eltype(names)}}()
+            repacked = false
+            for step in 1:600
+                r = rand(rng)
+                u, v = rand(rng, names), rand(rng, names)
+                unused = g.adj.unused
+                if r < 0.45
+                    u == v || (add_edge!(g, u, v); push!(reference, Set((u, v))))
+                elseif r < 0.6
+                    es = [a => b for (a, b) in zip(rand(rng, names, 40), rand(rng, names, 40)) if a != b]
+                    add_edges!(g, es)
+                    foreach(e -> push!(reference, Set(e)), es)
+                elseif r < 0.8
+                    remove_edge!(g, u, v)
+                    delete!(reference, Set((u, v)))
+                elseif has_vertex(g, u)
+                    remove_vertex!(g, u)
+                    filter!(e -> !(u in e), reference)
+                end
+                repacked |= g.adj.unused < unused
+                @test is_consistent(g) && nedges(g) == length(reference)
+                @test all(e -> has_edge(g, e...), reference)
+            end
+            @test repacked && copy(g) == g && is_consistent(copy(g))
+        end
+        hub = Graph(vcat(0, shuffle(rng, 1:300)), [0 => i for i in shuffle(rng, 1:300)])
+        @test is_consistent(hub) && degree(hub, 0) == 300 && has_edge(hub, 299, 0) && !has_edge(hub, 1, 2)
+        foreach(i -> add_edge!(hub, i, 0), 301:400)
+        @test is_consistent(hub) && degree(hub, 0) == 400
+        @test neighbors(chain(3), 2)[2] == 3 && eltype(neighbors(chain(3), 2)) == Int
+        @test_throws BoundsError neighbors(chain(3), 2)[3]
+        @test_throws BoundsError neighbor_indices(chain(3), 2)[0]
+        @test @allocated(neighbors(hub, 0)) == 0
+    end
+
     @testset "hashing and broadcasting" begin
         g1 = Graph([1, 2, 3], [1 => 2, 2 => 3])
         g2 = Graph(Any[3, 2, 1], [3 => 2, 1 => 2])
@@ -242,13 +289,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
     end
 
     @testset "dense name lookup" begin
-        # the array lookup must agree with the dictionary after any sequence of changes
-        function consistent(g)
-            all(FastSimpleGraphs._code(g, v) == g.codes[v] == i for (i, v) in enumerate(vertices(g))) || return false
-            d = g.dense
-            d.active || return true
-            return count(!=(0), d.table) == nvertices(g) && all(vertices(g)[c] isa vertextype(g) for c in d.table if c != 0)
-        end
+        consistent = is_consistent
         g = grid((6, 7))
         @test g.dense.active && consistent(g)
         @test !has_vertex(g, (0, 1)) && !has_vertex(g, (7, 1)) && !has_vertex(g, (1, 8)) && !has_vertex(g, (-100, 3))
@@ -266,7 +307,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
                 w == v ? add_vertex!(g, v) : add_edge!(g, v, w)
             end
             @test consistent(g)
-            step % 50 == 0 && @test all(has_vertex(g, (i, j)) == haskey(g.codes, (i, j)) for i in -4:11, j in -4:11)
+            step % 50 == 0 && @test all(has_vertex(g, (i, j)) == ((i, j) in collect(vertices(g))) for i in -4:11, j in -4:11)
         end
 
         # far-flung names switch the table off, and enough new vertices bring it back
@@ -326,6 +367,11 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
                     @test all(dst(path[i]) == src(path[i + 1]) for i in 1:(length(path) - 1))
                 end
             end
+        end
+        # eccentricities are mostly settled by bounds rather than searches
+        spread = [ring(9), ring(10), grid((5, 6)), grid((4, 5); periodic = true), petersen(), comb_tree((5, 4)), complete(5), hexagonal_lattice(3, 4), Graph(1), Graph{Int}(), Graph(2)]
+        for g in [spread; [random_graph(rng, 30, m) for m in 29:3:80]]
+            @test eccentricities(g) == [eccentricity(g, v) for v in vertices(g)]
         end
         @test !is_connected(Graph{Int}()) && is_connected(Graph(1)) && is_tree(Graph(1))
         @test center(Graph(1)) == [1]

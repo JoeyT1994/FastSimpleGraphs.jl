@@ -39,6 +39,7 @@ export AbstractGraph, AbstractEdge, Graph, Edge, graph,
     PlanarEmbedding, planar_embedding, positions, faces, outer_face, face_vertices,
     face_of_dart, vertex_polygon
 
+include("storage.jl")
 include("graph.jl")
 include("traversal.jl")
 include("trees.jl")

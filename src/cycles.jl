@@ -253,24 +253,20 @@ end
 
 # The graph made of the edges in `set`. `position` is a zeroed work vector.
 function _edge_set_graph(names::Vector{V}, esrc, edst, set, position) where {V}
-    kept = Int[]
-    adj = Vector{Int}[]
-    @inbounds for i in set
-        for v in (esrc[i], edst[i])
-            position[v] == 0 || continue
-            push!(kept, v)
-            push!(adj, Int[])
+    ends = Vector{Int}(undef, 2 * length(set))
+    kept = sizehint!(V[], length(set) + 1)
+    @inbounds for (k, i) in enumerate(set), (l, v) in ((2k - 1, esrc[i]), (2k, edst[i]))
+        if position[v] == 0
+            push!(kept, names[v])
             position[v] = length(kept)
         end
-        a, b = position[esrc[i]], position[edst[i]]
-        push!(adj[a], b)
-        push!(adj[b], a)
+        ends[l] = position[v]
     end
-    foreach(sort!, adj)
-    @inbounds for v in kept
-        position[v] = 0
+    @inbounds for i in set
+        position[esrc[i]] = position[edst[i]] = 0
     end
-    return _from_adjacency(names[kept], adj)
+    adj, nedges = _pack(ends, length(kept))
+    return _graph(kept, adj, nedges)
 end
 
 # Extend the path by each neighbour of its last vertex from which it can still get back to its

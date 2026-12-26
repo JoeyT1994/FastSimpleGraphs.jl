@@ -74,10 +74,10 @@ function PartitionedGraph(g::Graph{V}, partitions) where {V}
     crossing = Tuple{Int, Int}[]
     for (i, a) in enumerate(g.adj), j in a
         p, q = partition_of[i], partition_of[j]
-        p < q && push!(crossing, (p, q))
+        # most repeats follow one another
+        p < q && (isempty(crossing) || last(crossing) != (p, q)) && push!(crossing, (p, q))
     end
-    names = quotient.names
-    add_edges!(quotient, (names[p] => names[q] for (p, q) in unique!(sort!(crossing))))
+    _add_ends!(quotient, collect(Int, Iterators.flatten(unique!(sort!(crossing)))))
     return PartitionedGraph{V, P}(g, quotient, groups, partition_of)
 end
 

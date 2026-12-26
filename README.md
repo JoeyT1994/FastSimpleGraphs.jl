@@ -32,31 +32,32 @@ center(h)                                   # ["b"]
 ## Timings
 
 Against Graphs.jl 1.15, NamedGraphs.jl 0.14 and SimpleGraphs.jl 0.8 on a 40×40 grid, in
-microseconds (Julia 1.11, one laptop), with FastSimpleGraphs.jl's speedup in brackets. All but Graphs.jl
-are addressing their vertices by `(i, j)` name here. Graphs.jl uses integers.
+microseconds (Julia 1.12, one Apple laptop), with FastSimpleGraphs.jl's speedup in brackets. All but
+Graphs.jl are addressing their vertices by `(i, j)` name here. Graphs.jl uses integers.
 
 | | Graphs.jl | NamedGraphs.jl | SimpleGraphs.jl | FastSimpleGraphs.jl |
 |---|---|---|---|---|
-| Shortest path, corner to corner | 230 (16×) | 245 (18×) | 396 (30×) | 14 |
-| Eccentricity of a vertex | 234 (19×) | 285 (23×) | 458 (43×) | 12 |
-| Steiner tree, 3 terminals | 793 (9×) | 810 (9×) | – | 90 |
-| Centre of a spanning tree | 362,000 (14,300×) | 450,000 (17,800×) | 665,000 (27,700×) | 25 |
-| Induced subgraph, 400 vertices | 67 (3×) | 130 (6×) | 253 (11×) | 24 |
-| Connected components | 28 (1.6×) | 29 (1.7×) | 529 (33×) | 17 |
-| Build the grid | 104 (1.2×) | 155 (1.8×) | 8,440 (96×) | 87 |
-| Copy | 32 (0.8×) | 255 (6×) | 1,610 (37×) | 41 |
-| `has_edge` on every edge | 22 (0.6×) | 144 (4×) | 44 (1.1×) | 37 |
-| `neighbors` of every vertex | 0.7 (0.15×) | 58 (12×) | 188 (40×) | 4.7 |
+| Shortest path, corner to corner | 74 (20×) | 69 (19×) | 222 (60×) | 3.7 |
+| Eccentricity of a vertex | 73 (21×) | 87 (25×) | 252 (73×) | 3.5 |
+| Steiner tree, 3 terminals | 274 (20×) | 279 (20×) | – | 14 |
+| Centre of a spanning tree | 179,000 (27,400×) | 214,000 (32,700×) | 399,000 (61,000×) | 6.5 |
+| Induced subgraph, 400 vertices | 29 (3.2×) | 59 (6.4×) | 82 (8.8×) | 9.2 |
+| Connected components | 12 (2.3×) | 12 (2.4×) | 148 (28×) | 5.3 |
+| Build the grid | 52 (12×) | 73 (17×) | 3,620 (826×) | 4.4 |
+| Copy | 11 (8.3×) | 134 (104×) | 114 (88×) | 1.3 |
+| `has_edge` on every edge | 6.1 (0.9×) | 41 (6.0×) | 16 (2.4×) | 6.8 |
+| `neighbors` of every vertex | 2.0 (0.5×) | 27 (6.9×) | 57 (15×) | 3.9 |
 
+[benchmark/compare.jl](benchmark/compare.jl) makes this table.
 [benchmark/run.jl](benchmark/run.jl) times these and the other operations that tensor network
-codes lean on, for this package alone.
+codes lean on, for this package alone. SimpleGraphs.jl is timed with its cache of earlier results switched off.
 
-SimpleGraphs.jl is timed with its cache of earlier results switched off.
-
-The algorithms are faster because they are written for unweighted, undirected graphs only.
-Looking a vertex up by name costs an array read when the names are integers or tuples of
-integers, as on a lattice, and a hash of the name otherwise. Graphs.jl skips even that, so it
-wins when a loop does nothing but look up integer vertices.
+The algorithms are faster because they are written for unweighted, undirected graphs only, and
+because the neighbours of all the vertices lie in one vector, so that a search runs through memory
+in order and a copy is a few block copies. Looking a vertex up by name costs an array read when the
+names are integers or tuples of up to four integers that lie close together, as on a lattice, and a
+hash of the name otherwise. Graphs.jl skips even that, so it wins when a loop does nothing but look
+up integer vertices.
 
 ## What is in it
 

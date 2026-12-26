@@ -1,55 +1,45 @@
-# Remove the elements of the sorted vector `b` from the sorted vector `a`.
-function _setdiff_sorted!(a::Vector{Int}, b::Vector{Int})
-    k, m = 0, 1
-    @inbounds for x in a
-        while m <= length(b) && b[m] < x
-            m += 1
-        end
-        (m <= length(b) && b[m] == x) && continue
-        a[k += 1] = x
-    end
-    return resize!(a, k)
-end
-
-# A breadth-first spanning forest, as its own sorted adjacency lists, and its number of edges.
-function _spanning_forest!(visited::Vector{Bool}, queue::Vector{Int}, adj::Vector{Vector{Int}})
+# A breadth-first spanning forest, as its own adjacency lists, and its number of edges.
+function _spanning_forest!(visited::Vector{Bool}, queue::Vector{Int}, adj::Adjacency)
     n = length(adj)
-    forest = [Int[] for _ in 1:n]
+    forest = _empty_like(adj)
     fill!(visited, false)
+    resize!(queue, n)
     nedges = 0
     @inbounds for s in 1:n
         (visited[s] || isempty(adj[s])) && continue
         visited[s] = true
-        empty!(queue)
-        push!(queue, s)
-        head = 1
-        while head <= length(queue)
+        queue[1] = s
+        head, tail = 1, 1
+        while head <= tail
             u = queue[head]
             head += 1
             for w in adj[u]
-                if !visited[w]
-                    visited[w] = true
-                    push!(forest[u], w)
-                    push!(forest[w], u)
-                    push!(queue, w)
-                    nedges += 1
-                end
+                visited[w] && continue
+                visited[w] = true
+                _push!(forest, u, w)
+                _push!(forest, w, u)
+                queue[tail += 1] = w
             end
         end
+        nedges += tail - 1
     end
-    foreach(sort!, forest)
+    for u in 1:n
+        _sort_unique!(forest, u)
+    end
     return forest, nedges
 end
 
 # Split the edges into forests, greedily: each one spans what is left after the ones before it.
-function _forest_cover(adj::Vector{Vector{Int}})
-    remaining = map(copy, adj)
+function _forest_cover(adj::Adjacency)
+    remaining = copy(adj)
     nremaining = sum(length, adj; init = 0) >> 1
     visited, queue = Vector{Bool}(undef, length(adj)), Int[]
-    forests = Vector{Vector{Int}}[]
+    forests = Adjacency[]
     while nremaining > 0
         forest, nedges = _spanning_forest!(visited, queue, remaining)
-        foreach(_setdiff_sorted!, remaining, forest)
+        for u in eachindex(forest)
+            _setdiff_sorted!(remaining, u, forest[u])
+        end
         nremaining -= nedges
         push!(forests, forest)
     end
@@ -125,13 +115,13 @@ function edge_sweep(g::Graph{V}; root = default_root) where {V}
             end
             empty!(order)
             _postorder!(order, parent, ptr, stack, forest, r)
-            inwards = (length(sequence) + 1):(length(sequence) + length(order) - 1)
-            for k in 1:(length(order) - 1)
+            start, m = length(sequence), length(order) - 1
+            resize!(sequence, start + 2 * m)
+            @inbounds for k in 1:m
                 u = order[k]
-                push!(sequence, Edge{V}(names[u], names[parent[u]]))
-            end
-            for k in reverse(inwards)
-                push!(sequence, reverse(sequence[k]))
+                v = parent[u]
+                sequence[start + k] = Edge{V}(names[u], names[v])
+                sequence[start + 2 * m + 1 - k] = Edge{V}(names[v], names[u])
             end
         end
         fill!(parent, 0)
