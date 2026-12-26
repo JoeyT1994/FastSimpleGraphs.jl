@@ -1,7 +1,7 @@
 function _grid(names::Vector, dims::NTuple{N, Int}, periodic::Bool) where {N}
     all(>=(0), dims) || throw(ArgumentError("grid dimensions must be non-negative"))
     n = prod(dims)
-    strides = ntuple(d -> prod(dims[1:(d - 1)]; init = 1), Val(N))
+    strides = ntuple(d -> prod(k -> dims[k], 1:(d - 1); init = 1), Val(N))
     slots, store = Vector{Slot}(undef, n), Vector{Int}(undef, 2 * N * n)
     adj = Adjacency(slots, store, 0)
     i, next = 0, 1
