@@ -282,18 +282,28 @@ end
     return slot
 end
 
+# For a known member of a one-dimensional box, the table's own bounds
+# check covers the only coordinate. Keep the per-axis checks in higher ranks.
+@inline _write_slot(d::DenseIndex, v::Tuple{Int}) = v[1] - d.lo[1] + 1
+@inline _write_slot(d::DenseIndex, v) = _dense_slot(d, v)
+
 # A box may have this many points around `n` names.
 _max_volume(n) = 8 * n + 64
-_volume(lo, hi) = prod(Float64.(hi) .- Float64.(lo) .+ 1)
 
 # Put the table over the box from `lo` to `hi`, if that is not too large for `names`.
 function _fill_dense!(d::DenseIndex, names, lo::NTuple{4, Int}, hi::NTuple{4, Int})
-    volume = _volume(lo, hi)
-    volume <= _max_volume(length(names)) || return false
+    # A single axis can span the entire Int range. Widen before subtracting and
+    # stop after each factor, so even the next product fits in the wider type.
+    limit = _max_volume(length(names))
+    volume = widen(1)
+    for k in 1:4
+        volume *= widen(hi[k]) - lo[k] + 1
+        volume <= limit || return false
+    end
     d.active, d.lo, d.dims = true, lo, hi .- lo .+ 1
     fill!(resize!(d.table, Int(volume)), 0)
-    @inbounds for (i, v) in enumerate(names)
-        d.table[_dense_slot(d, _coordinates(v))] = i
+    for (i, v) in enumerate(names)
+        d.table[_write_slot(d, _coordinates(v))] = i
     end
     return true
 end
@@ -342,6 +352,9 @@ _all_distinct(codes::Dict, d::DenseIndex, names) =
 # The code of a name, 0 if there is none.
 @inline _lookup(codes::Dict, d::DenseIndex, v) = get(codes, v, 0)
 @inline function _lookup(codes::Dict{V, Int}, d::DenseIndex, v::V) where {V <: DenseName}
+    # Only concrete name types can have a table. In a union, 1 and (1,)
+    # have identical coordinates but are different dictionary keys.
+    isconcretetype(V) || return get(codes, v, 0)
     slot = _dense_slot(d, _coordinates(v))
     return slot == 0 ? _lookup_outside(codes, d, _coordinates(v)...) : @inbounds d.table[slot]
 end
@@ -390,17 +403,15 @@ end
 # Stretch the box to hold `x`, doubling it along each direction of growth so that a graph built
 # one vertex at a time is tabulated only O(log n) times.
 @noinline function _stretch!(d::DenseIndex, names, x::NTuple{4, Int})
-    limit = _max_volume(length(names))
-    lo, hi = d.lo, d.lo .+ d.dims .- 1
+    lo, hi = d.lo, d.lo .+ (d.dims .- 1)
+    # Clip the doubled box to representable coordinates before testing its volume.
     roomy_lo = map(lo, hi, x) do l, h, y
         y >= l && return l
-        extent = Float64(h) - Float64(y) + 1
-        return extent <= limit ? min(y, y - (h - y + 1)) : y
+        return Int(max(typemin(Int), 2 * widen(y) - h - 1))
     end
     roomy_hi = map(lo, hi, x) do l, h, y
         y <= h && return h
-        extent = Float64(y) - Float64(l) + 1
-        return extent <= limit ? max(y, y + (y - l + 1)) : y
+        return Int(min(typemax(Int), 2 * widen(y) - l + 1))
     end
     return _fill_dense!(d, names, roomy_lo, roomy_hi) || _fill_dense!(d, names, min.(lo, x), max.(hi, x))
 end
@@ -408,7 +419,7 @@ end
 # Record that `name` now has code `i`, or with `i = 0` that it has left the graph.
 function _index_set!(codes::Dict, d::DenseIndex, name, i::Int)
     if d.active
-        @inbounds d.table[_dense_slot(d, _coordinates(name))] = i
+        d.table[_write_slot(d, _coordinates(name))] = i
     elseif i == 0
         delete!(codes, name)
     else

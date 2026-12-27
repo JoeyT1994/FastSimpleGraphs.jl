@@ -292,6 +292,48 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test isempty(undocumented)
     end
 
+    @testset "exact vertex coordinates at integer limits" begin
+        low, high = typemin(Int), typemax(Int)
+        starts = [low, high - 3]
+        Sys.WORD_SIZE == 64 && append!(starts, [2^53, -2^53 - 3])
+        for x in starts
+            # Build, grow in both directions, then move the last code on deletion.
+            g = Graph([x + 1, x + 2])
+            @test g.dense.active && length(g.dense.table) == 2 && is_consistent(g)
+            add_edge!(g, x, x + 3)
+            @test g.dense.active && is_consistent(g) && has_edge(g, x, x + 3)
+            remove_vertex!(g, x + 1)
+            @test !has_vertex(g, x + 1) && is_consistent(g)
+            @test !has_vertex(g, x == low ? high : low)
+        end
+
+        g = Graph([(low, high), (low + 1, high - 1)])
+        @test g.dense.active && length(g.dense.table) == 4 && is_consistent(g)
+        add_vertex!(g, (high, low))
+        @test !g.dense.active && is_consistent(g)
+        for vs in ([low, high], [(low, low), (high, high)], [(0, 0, 0, 0), ntuple(_ -> high, 4)])
+            h = Graph(vs)
+            @test !h.dense.active && is_consistent(h)
+        end
+    end
+
+    @testset "dictionary keys and converted merge targets" begin
+        names = Union{Int, Tuple{Int}}[1, (1,), 2, (3,)]
+        g = Graph(names)
+        @test !g.dense.active && is_consistent(g)
+        @test !has_vertex(g, 3) && !has_vertex(g, (2,))
+        add_vertex!(g, 2)
+        @test collect(vertices(g)) == names
+        add_edge!(g, 1, (1,))
+        remove_vertex!(g, 1)
+        @test !has_vertex(g, 1) && has_vertex(g, (1,)) && is_consistent(g)
+
+        h = Graph(Float32[1, 2, 3])
+        add_edge!(h, 1f0, 3f0)
+        merge_vertices!(h, [1, 2]; merged_vertex = nextfloat(1.0))
+        @test nvertices(h) == 2 && has_edge(h, 1f0, 3f0) && is_consistent(h)
+    end
+
     @testset "dense name lookup" begin
         consistent = is_consistent
         g = grid((6, 7))

@@ -206,7 +206,7 @@ Positions are stable until a vertex is removed.
 end
 @inline function vertex_index(g::Graph{V}, v::V) where {V <: DenseName}
     i = _code(g, v)
-    i == 0 && _missing_dense_vertex(V, _coordinates(v)...)
+    i == 0 && _missing_dense_vertex(typeof(v), _coordinates(v)...)
     return i
 end
 # bare integers again, for the same reason as in `_lookup`
@@ -647,11 +647,12 @@ in `g` yet.
 """
 function merge_vertices!(g::Graph, vs; merged_vertex = first(vs))
     merging = g.names[_distinct_codes(g, vs)]
-    add_vertex!(g, merged_vertex)
+    # Conversion to the graph's name type may select an existing vertex.
+    target = g.names[_code!(g, merged_vertex)]
     for v in merging
-        isequal(v, merged_vertex) && continue
+        isequal(v, target) && continue
         for w in collect(neighbors(g, v))
-            isequal(w, merged_vertex) || add_edge!(g, merged_vertex, w)
+            isequal(w, target) || add_edge!(g, target, w)
         end
         remove_vertex!(g, v)
     end
