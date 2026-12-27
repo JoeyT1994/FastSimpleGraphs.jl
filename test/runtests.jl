@@ -1,6 +1,7 @@
 using FastSimpleGraphs
 using Random
 using Test
+using Test: detect_ambiguities, detect_unbound_args
 
 # Independent, slow references for the checks below
 function reference_distances(g, s)
@@ -40,6 +41,10 @@ function is_proper_coloring(g, layers, es = collect(edges(g)))
     end
     return length(seen) == length(es) && all(e -> (src(e), dst(e)) in seen, es)
 end
+
+# At testset scope Julia 1.10 boxes the returned view. Measure in a
+# specialized function and keep the lookup observable to the optimizer.
+neighbor_allocations(g, v) = @allocated Base.donotdelete(neighbors(g, v))
 
 struct Wrapped{V} <: AbstractGraph{V}
     inner::Graph{V}
@@ -167,14 +172,170 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test length(boundary_edges(grid((6, 6)), [(i, j) for i in 1:6 for j in 1:3])) == 6
     end
 
-    @testset "dense name lookup" begin
-        # the array lookup must agree with the dictionary after any sequence of changes
-        function consistent(g)
-            all(FastSimpleGraphs._code(g, v) == g.codes[v] == i for (i, v) in enumerate(vertices(g))) || return false
-            d = g.dense
-            d.active || return true
-            return count(!=(0), d.table) == nvertices(g) && all(vertices(g)[c] isa vertextype(g) for c in d.table if c != 0)
+    # The invariants every graph has to keep, whatever was done to it
+    function is_consistent(g)
+        all(issorted(a; lt = <=) for a in g.adj) || return false
+        all(insorted(i, g.adj[j]) for (i, a) in enumerate(g.adj) for j in a) || return false
+        sum(length, g.adj; init = 0) == 2 * nedges(g) || return false
+        length(g.adj) == nvertices(g) || return false
+        # no two lists share storage, and the unused rest is accounted for
+        owned = Int[k for s in g.adj.slots for k in s.first:(s.first + s.cap - 1)]
+        (allunique(owned) && all(in(eachindex(g.adj.store)), owned)) || return false
+        length(g.adj.store) == length(owned) + g.adj.unused || return false
+        # one index is in use, and holds exactly the vertices
+        d = g.dense
+        (d.active ? isempty(g.codes) && count(!=(0), d.table) == nvertices(g) : length(g.codes) == nvertices(g)) || return false
+        return all(vertex_index(g, v) == i for (i, v) in enumerate(vertices(g)))
+    end
+
+    @testset "failed and self-referential modification" begin
+        # a modification that throws leaves the graph as it was
+        g = grid((3, 3))
+        h = copy(g)
+        @test_throws ArgumentError add_edge!(g, (9, 9), (9, 9))
+        @test_throws ArgumentError add_edges!(g, [(1, 1) => (3, 3), (7, 7) => (1, 1), (2, 2) => (2, 2)])
+        @test_throws InexactError add_edges!(g, [(1, 1) => (3, 3), (1, 1) => (1.5, 2.0)])
+        @test_throws InexactError add_edge!(g, (8, 8), (1.5, 2.0))
+        @test_throws InexactError add_vertices!(g, [(8, 8), (1.5, 2.0)])
+        @test_throws ArgumentError remove_vertices!(g, [(1, 1), (9, 9)])
+        @test_throws ArgumentError merge_vertices!(g, [(9, 9), (1, 1)])
+        @test g == h && vertices(g) == vertices(h) && is_consistent(g)
+        @test !has_vertex(g, (7, 7)) && !has_vertex(g, (8, 8)) && !has_vertex(g, (9, 9))
+
+        # the arguments may be read off the graph being modified
+        @test nvertices(remove_vertices!(grid((3, 3)), (v for v in vertices(g)))) == 0
+        for (f!, args, nv, ne) in (
+                (remove_vertices!, vertices, 0, 0), (remove_vertices!, h -> neighbors(h, (2, 2)), 5, 0),
+                (remove_edges!, edges, 9, 0), (add_edges!, edges, 9, 12),
+                (add_vertices!, h -> (v .+ 1 for v in vertices(h)), 14, 12),
+                (add_edges!, h -> (v => v .+ 1 for v in vertices(h)), 14, 21),
+                (merge_vertices!, h -> neighbors(h, (2, 2)), 6, 5),
+            )
+            h = grid((3, 3))
+            f!(h, args(h))
+            @test nvertices(h) == nv && nedges(h) == ne && is_consistent(h)
         end
+        @test merge_vertices(chain(4), [2, 3, 3, 2]) == Graph([1, 2, 4], [1 => 2, 2 => 4])
+        @test merge_vertices(chain(4), [2, 3]; merged_vertex = 9) == Graph([1, 9, 4], [1 => 9, 9 => 4])
+        @test nvertices(remove_vertices(chain(4), [1, 1])) == 3
+
+        # names that only match after conversion
+        h = Graph(Float32[0.1])
+        @test nvertices(add_vertex!(h, 0.1)) == 1
+        @test_throws ArgumentError add_edge!(h, 0.1, 0.1f0)
+        @test nedges(add_edge!(h, 0.1, 0.2)) == 1 && nvertices(h) == 2 && is_consistent(h)
+
+        # adding in bulk against one at a time, onto a graph that has some of the edges
+        rng = MersenneTwister(8)
+        for n in (5, 40)
+            es = [Edge(u, v) for (u, v) in ((rand(rng, 1:n), rand(rng, 1:n)) for _ in 1:60) if u != v]
+            h = Graph(1:n, es[1:20])
+            @test add_edges(h, es) == foldl(add_edge!, es; init = copy(h)) && is_consistent(add_edges(h, es))
+        end
+    end
+
+    @testset "adjacency storage" begin
+        # against a plain set of edges, through growth, removal and repacking
+        rng = MersenneTwister(9)
+        for names in (1:60, string.(1:60), [(i, j, k, l, m) for i in 1:2 for j in 1:2 for k in 1:3 for l in 1:1 for m in 1:5])
+            g = Graph(names)
+            reference = Set{Set{eltype(names)}}()
+            repacked = false
+            for step in 1:600
+                r = rand(rng)
+                u, v = rand(rng, names), rand(rng, names)
+                unused = g.adj.unused
+                if r < 0.45
+                    u == v || (add_edge!(g, u, v); push!(reference, Set((u, v))))
+                elseif r < 0.6
+                    es = [a => b for (a, b) in zip(rand(rng, names, 40), rand(rng, names, 40)) if a != b]
+                    add_edges!(g, es)
+                    foreach(e -> push!(reference, Set(e)), es)
+                elseif r < 0.8
+                    remove_edge!(g, u, v)
+                    delete!(reference, Set((u, v)))
+                elseif has_vertex(g, u)
+                    remove_vertex!(g, u)
+                    filter!(e -> !(u in e), reference)
+                end
+                repacked |= g.adj.unused < unused
+                @test is_consistent(g) && nedges(g) == length(reference)
+                @test all(e -> has_edge(g, e...), reference)
+            end
+            @test repacked && copy(g) == g && is_consistent(copy(g))
+        end
+        hub = Graph(vcat(0, shuffle(rng, 1:300)), [0 => i for i in shuffle(rng, 1:300)])
+        @test is_consistent(hub) && degree(hub, 0) == 300 && has_edge(hub, 299, 0) && !has_edge(hub, 1, 2)
+        foreach(i -> add_edge!(hub, i, 0), 301:400)
+        @test is_consistent(hub) && degree(hub, 0) == 400
+        @test neighbors(chain(3), 2)[2] == 3 && eltype(neighbors(chain(3), 2)) == Int
+        @test_throws BoundsError neighbors(chain(3), 2)[3]
+        @test_throws BoundsError neighbor_indices(chain(3), 2)[0]
+        @test neighbor_allocations(hub, 0) == 0
+    end
+
+    @testset "hashing and broadcasting" begin
+        g1 = Graph([1, 2, 3], [1 => 2, 2 => 3])
+        g2 = Graph(Any[3, 2, 1], [3 => 2, 1 => 2])
+        @test g1 == g2 && isequal(g1, g2) && hash(g1) == hash(g2) && length(unique([g1, copy(g1)])) == 1
+        @test hash(g1) != hash(Graph(3)) && hash(g1) != hash(Graph([1, 2, 3], [1 => 2, 1 => 3]))
+        @test has_vertex.(g1, [1, 4]) == [true, false] && degree.(g1, 1:3) == [1, 2, 1]
+        @test has_edge.([g1, Graph(3)], Edge(1, 2)) == [true, false]
+        @test vertextype(Edge(1, 2)) == vertextype(Edge{Int}) == vertextype(PartitionEdge(1, 2)) == Int
+    end
+
+    @testset "public interface" begin
+        @test isempty(detect_ambiguities(FastSimpleGraphs)) && isempty(detect_unbound_args(FastSimpleGraphs))
+        undocumented = filter(names(FastSimpleGraphs)) do name
+            !haskey(Base.Docs.meta(FastSimpleGraphs), Base.Docs.Binding(FastSimpleGraphs, name))
+        end
+        @test isempty(undocumented)
+    end
+
+    @testset "exact vertex coordinates at integer limits" begin
+        low, high = typemin(Int), typemax(Int)
+        starts = [low, high - 3]
+        Sys.WORD_SIZE == 64 && append!(starts, [2^53, -2^53 - 3])
+        for x in starts
+            # Build, grow in both directions, then move the last code on deletion.
+            g = Graph([x + 1, x + 2])
+            @test g.dense.active && length(g.dense.table) == 2 && is_consistent(g)
+            add_edge!(g, x, x + 3)
+            @test g.dense.active && is_consistent(g) && has_edge(g, x, x + 3)
+            remove_vertex!(g, x + 1)
+            @test !has_vertex(g, x + 1) && is_consistent(g)
+            @test !has_vertex(g, x == low ? high : low)
+        end
+
+        g = Graph([(low, high), (low + 1, high - 1)])
+        @test g.dense.active && length(g.dense.table) == 4 && is_consistent(g)
+        add_vertex!(g, (high, low))
+        @test !g.dense.active && is_consistent(g)
+        for vs in ([low, high], [(low, low), (high, high)], [(0, 0, 0, 0), ntuple(_ -> high, 4)])
+            h = Graph(vs)
+            @test !h.dense.active && is_consistent(h)
+        end
+    end
+
+    @testset "dictionary keys and converted merge targets" begin
+        names = Union{Int, Tuple{Int}}[1, (1,), 2, (3,)]
+        g = Graph(names)
+        @test !g.dense.active && is_consistent(g)
+        @test !has_vertex(g, 3) && !has_vertex(g, (2,))
+        add_vertex!(g, 2)
+        @test collect(vertices(g)) == names
+        add_edge!(g, 1, (1,))
+        remove_vertex!(g, 1)
+        @test !has_vertex(g, 1) && has_vertex(g, (1,)) && is_consistent(g)
+
+        h = Graph(Float32[1, 2, 3])
+        add_edge!(h, 1f0, 3f0)
+        merge_vertices!(h, [1, 2]; merged_vertex = nextfloat(1.0))
+        @test nvertices(h) == 2 && has_edge(h, 1f0, 3f0) && is_consistent(h)
+    end
+
+    @testset "dense name lookup" begin
+        consistent = is_consistent
         g = grid((6, 7))
         @test g.dense.active && consistent(g)
         @test !has_vertex(g, (0, 1)) && !has_vertex(g, (7, 1)) && !has_vertex(g, (1, 8)) && !has_vertex(g, (-100, 3))
@@ -192,7 +353,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
                 w == v ? add_vertex!(g, v) : add_edge!(g, v, w)
             end
             @test consistent(g)
-            step % 50 == 0 && @test all(has_vertex(g, (i, j)) == haskey(g.codes, (i, j)) for i in -4:11, j in -4:11)
+            step % 50 == 0 && @test all(has_vertex(g, (i, j)) == ((i, j) in collect(vertices(g))) for i in -4:11, j in -4:11)
         end
 
         # far-flung names switch the table off, and enough new vertices bring it back
@@ -252,6 +413,11 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
                     @test all(dst(path[i]) == src(path[i + 1]) for i in 1:(length(path) - 1))
                 end
             end
+        end
+        # eccentricities are mostly settled by bounds rather than searches
+        spread = [ring(9), ring(10), grid((5, 6)), grid((4, 5); periodic = true), petersen(), comb_tree((5, 4)), complete(5), hexagonal_lattice(3, 4), Graph(1), Graph{Int}(), Graph(2)]
+        for g in [spread; [random_graph(rng, 30, m) for m in 29:3:80]]
+            @test eccentricities(g) == [eccentricity(g, v) for v in vertices(g)]
         end
         @test !is_connected(Graph{Int}()) && is_connected(Graph(1)) && is_tree(Graph(1))
         @test center(Graph(1)) == [1]
@@ -328,6 +494,15 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test nedges(steiner_tree(g, [(1, 1), (1, 6), (6, 1)])) == 10
         @test nedges(steiner_tree(g, [(1, 1), (1, 6), (6, 1), (6, 6)])) <= 20
         @test_throws ArgumentError steiner_tree(Graph(3), [1, 2])
+        for _ in 1:200
+            g = random_graph(rng, 25, 35)
+            component = argmax(length, connected_components(g))
+            terminals = rand(rng, component, rand(rng, 1:6))
+            t = steiner_tree(g, terminals)
+            @test is_consistent(t) && is_tree(t) && all(has_edge(g, e) for e in edges(t))
+            @test all(has_vertex(t, v) for v in terminals) && all(v in terminals for v in leaves(t))
+            length(terminals) == 2 && @test nedges(t) == length(shortest_path(g, terminals...))
+        end
     end
 
     @testset "cycles" begin
@@ -345,12 +520,19 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         end
         undirected(es) = Set(Set((src(e), dst(e))) for e in es)
         rng = MersenneTwister(4)
-        for g in (grid((3, 3)), complete(5), random_graph(rng, 8, 13), petersen())
+        # loops joined by paths, sharing vertices or long strands, on their own, and with dangling trees
+        dumbbell = Graph(1:8, [1 => 2, 2 => 3, 3 => 1, 3 => 4, 4 => 5, 5 => 6, 6 => 7, 7 => 5, 7 => 8])
+        bowtie = Graph(1:6, [1 => 2, 2 => 3, 3 => 1, 3 => 4, 4 => 5, 5 => 3, 5 => 6])
+        theta = Graph(1:8, [1 => 2, 1 => 3, 3 => 2, 1 => 4, 4 => 5, 5 => 2, 1 => 6, 6 => 7, 7 => 8, 8 => 2])
+        rings = Graph(1:9, [1 => 2, 2 => 3, 3 => 1, 4 => 5, 5 => 6, 6 => 7, 7 => 4, 8 => 9])
+        sparse_graphs = [random_graph(rng, 12, 14) for _ in 1:10]
+        for g in (grid((3, 3)), complete(5), random_graph(rng, 8, 13), petersen(), dumbbell, bowtie, theta, rings, sparse_graphs...)
             for max_edges in (4, 6, 9)
                 subs = generalized_loops(g, max_edges)
                 sets = [undirected(edges(h)) for h in subs]
                 @test allunique(sets)
                 @test Set(sets) == reference_leafless(g, max_edges)
+                @test all(is_consistent, subs)
             end
         end
         @test isempty(generalized_loops(comb_tree((3, 3)), 10))
@@ -359,6 +541,14 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test length(generalized_loops(grid((4, 4)), 6)) == 9 + 12
 
         g = grid((3, 3))
+        # the cycles are the generalised loops with every degree two
+        for g in (grid((4, 4)), triangular_lattice(3, 4), hexagonal_lattice(3, 3), random_graph(rng, 14, 22)), k in 3:10
+            simple = filter(h -> all(v -> degree(h, v) == 2, vertices(h)), generalized_loops(g, k))
+            found = [undirected(cycle_edges(c)) for c in cycles(g, k)]
+            @test allunique(found) && Set(found) == Set(undirected(edges(h)) for h in simple)
+        end
+        @test length(cycles(g, typemax(Int))) == 13 && length(generalized_loops(ring(200), 200)) == 1
+
         @test length(cycles(g, 4)) == 4
         @test length(cycles(g, 6)) == 8
         @test length(cycles(g, 8)) == 13
@@ -403,6 +593,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test length(layers) == 2 && is_proper_coloring(g, layers, bonds)
         @test length(edge_coloring(g, bonds, 4)) == 4
         @test_throws ArgumentError edge_coloring(g, [(1, 1) => (3, 3)])
+        @test edge_coloring(chain(3), [1 => 2, 2 => 1, 1 => 2]) == [[Edge(1, 2)]]
 
         # the fallbacks, which the graphs above rarely reach
         for g in [others; bipartite]
@@ -462,6 +653,10 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test length(cycles(t, 3)) == 15
         t = triangular_lattice(4, 6; periodic = true)
         @test all(degree(t, v) == 6 for v in vertices(t)) && nvertices(t) == 12
+        for lattice in (hexagonal_lattice, triangular_lattice)
+            @test nvertices(lattice(0, 3)) == nvertices(lattice(3, 0)) == 0
+            @test_throws ArgumentError lattice(-1, 2)
+        end
     end
 
     @testset "partitioned graphs" begin
@@ -531,6 +726,8 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test p isa Graph{NTuple{2, Float64}} && is_connected(p)
         @test all(hypot(v...) <= 1 + 1.0e-6 for v in vertices(p))
         @test all(length(f) == 4 for f in faces(planar_embedding(p)))
+        @test has_vertex(p, (0.0, 0.0)) && !any(v -> any(x -> x === -0.0, v), vertices(p))
+        @test_throws ArgumentError penrose_tiling(-1)
 
         circuit = [("H", [1]), ("CX", [1, 2]), ("CX", [2, 3]), ("CX", [2, 1]), ("X", [4])]
         g = interaction_graph(c[2] for c in circuit)
@@ -619,5 +816,6 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test length(edge_sweep(w)) == 24
         @test length(edge_coloring(w)) == 4 && length(shortest_path(w, (1, 1), (3, 3))) == 4
         @test collect(edges(w)) == collect(edges(graph(w)))
+        @test rename_vertices(v -> v .+ 1, w) == rename_vertices(v -> v .+ 1, graph(w))
     end
 end

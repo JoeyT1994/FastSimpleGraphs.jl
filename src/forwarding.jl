@@ -18,3 +18,4 @@ for f in (
         return $f(h, args...; kwargs...)
     end
 end
+rename_vertices(f, g::AbstractGraph) = rename_vertices(f, graph(g))

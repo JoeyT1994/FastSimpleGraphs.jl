@@ -1,57 +1,45 @@
-# Remove the elements of the sorted vector `b` from the sorted vector `a`.
-function _setdiff_sorted!(a::Vector{Int}, b::Vector{Int})
-    k, m = 0, 1
-    @inbounds for x in a
-        while m <= length(b) && b[m] < x
-            m += 1
-        end
-        (m <= length(b) && b[m] == x) && continue
-        a[k += 1] = x
-    end
-    return resize!(a, k)
-end
-
-# Move a breadth-first spanning forest of the edges in `remaining` into its own adjacency lists.
-function _peel_forest!(remaining::Vector{Vector{Int}}, visited::Vector{Bool}, queue::Vector{Int})
-    n = length(remaining)
-    forest = [Int[] for _ in 1:n]
+# A breadth-first spanning forest, as its own adjacency lists, and its number of edges.
+function _spanning_forest!(visited::Vector{Bool}, queue::Vector{Int}, adj::Adjacency)
+    n = length(adj)
+    forest = _empty_like(adj)
     fill!(visited, false)
+    resize!(queue, n)
     nedges = 0
     @inbounds for s in 1:n
-        (visited[s] || isempty(remaining[s])) && continue
+        (visited[s] || isempty(adj[s])) && continue
         visited[s] = true
-        empty!(queue)
-        push!(queue, s)
-        head = 1
-        while head <= length(queue)
+        queue[1] = s
+        head, tail = 1, 1
+        while head <= tail
             u = queue[head]
             head += 1
-            for w in remaining[u]
-                if !visited[w]
-                    visited[w] = true
-                    push!(forest[u], w)
-                    push!(forest[w], u)
-                    push!(queue, w)
-                    nedges += 1
-                end
+            for w in adj[u]
+                visited[w] && continue
+                visited[w] = true
+                _push!(forest, u, w)
+                _push!(forest, w, u)
+                queue[tail += 1] = w
             end
         end
+        nedges += tail - 1
     end
     for u in 1:n
-        isempty(forest[u]) && continue
-        _setdiff_sorted!(remaining[u], sort!(forest[u]))
+        _sort_unique!(forest, u)
     end
     return forest, nedges
 end
 
 # Split the edges into forests, greedily: each one spans what is left after the ones before it.
-function _forest_cover(adj::Vector{Vector{Int}})
-    remaining = map(copy, adj)
+function _forest_cover(adj::Adjacency)
+    remaining = copy(adj)
     nremaining = sum(length, adj; init = 0) >> 1
     visited, queue = Vector{Bool}(undef, length(adj)), Int[]
-    forests = Vector{Vector{Int}}[]
+    forests = Adjacency[]
     while nremaining > 0
-        forest, nedges = _peel_forest!(remaining, visited, queue)
+        forest, nedges = _spanning_forest!(visited, queue, remaining)
+        for u in eachindex(forest)
+            _setdiff_sorted!(remaining, u, forest[u])
+        end
         nremaining -= nedges
         push!(forests, forest)
     end
@@ -66,7 +54,7 @@ _with_adjacency(g::Graph{V}, adj, nedges) where {V} = Graph{V}(copy(g.names), co
 A breadth-first spanning tree of every connected component of `g`, on all of its vertices.
 """
 function spanning_forest(g::Graph)
-    forest, nedges = _peel_forest!(map(copy, g.adj), Vector{Bool}(undef, nvertices(g)), Int[])
+    forest, nedges = _spanning_forest!(Vector{Bool}(undef, nvertices(g)), Int[], g.adj)
     return _with_adjacency(g, forest, nedges)
 end
 
@@ -127,13 +115,13 @@ function edge_sweep(g::Graph{V}; root = default_root) where {V}
             end
             empty!(order)
             _postorder!(order, parent, ptr, stack, forest, r)
-            inwards = (length(sequence) + 1):(length(sequence) + length(order) - 1)
-            for k in 1:(length(order) - 1)
+            start, m = length(sequence), length(order) - 1
+            resize!(sequence, start + 2 * m)
+            @inbounds for k in 1:m
                 u = order[k]
-                push!(sequence, Edge{V}(names[u], names[parent[u]]))
-            end
-            for k in reverse(inwards)
-                push!(sequence, reverse(sequence[k]))
+                v = parent[u]
+                sequence[start + k] = Edge{V}(names[u], names[v])
+                sequence[start + 2 * m + 1 - k] = Edge{V}(names[v], names[u])
             end
         end
         fill!(parent, 0)
@@ -144,90 +132,68 @@ end
 """
     steiner_tree(g, terminals)
 
-A small tree in `g` connecting the vertices `terminals`, by the 2-approximation of Kou, Markowsky
-and Berman. The result holds only the vertices of the tree.
+A small tree in `g` connecting the vertices `terminals`: a shortest path for two of them, and at
+most twice the smallest possible number of edges for more. The result holds only the vertices of
+the tree.
 """
 function steiner_tree(g::Graph{V}, terminals) where {V}
     names, adj = g.names, g.adj
     n = nvertices(g)
-    ts = unique!(Int[vertex_index(g, v) for v in terminals])
-    nt = length(ts)
-    nt <= 1 && return Graph{V}(names[ts])
+    ts = _distinct_codes(g, terminals)
+    length(ts) <= 1 && return Graph{V}(names[ts])
 
-    # shortest-path trees: parents[v, k] is the step from v towards terminal k
-    dists = Matrix{Int}(undef, n, nt)
-    parents = zeros(Int, n, nt)
-    dist, queue = fill(-1, n), Int[]
+    # Mehlhorn's form of the 2-approximation of Kou, Markowsky and Berman. One breadth-first
+    # search from all the terminals at once gives each vertex its nearest terminal.
+    nearest, parent, dist = zeros(Int, n), zeros(Int, n), zeros(Int, n)
     for (k, t) in enumerate(ts)
-        _bfs!(dist, queue, adj, t)
-        all(u -> dist[u] >= 0, ts) || throw(ArgumentError("the terminals are not connected"))
-        for u in queue
-            dists[u, k] = dist[u]
-            for w in adj[u]
-                if dist[w] == dist[u] - 1
-                    parents[u, k] = w
-                    break
-                end
-            end
-        end
-        _reset!(dist, queue)
+        nearest[t] = k
     end
-
-    # minimum spanning tree of the terminals under shortest-path distance (Prim), expanded into
-    # the union `h` of the paths it uses
-    h = Dict{Int, Vector{Int}}()
-    link(u, w) = (push!(get!(() -> Int[], h, u), w); push!(get!(() -> Int[], h, w), u))
-    intree = falses(nt)
-    best, from = fill(typemax(Int), nt), zeros(Int, nt)
-    best[1] = 0
-    for _ in 1:nt
-        k = 0
-        for l in 1:nt
-            (!intree[l] && (k == 0 || best[l] < best[k])) && (k = l)
-        end
-        intree[k] = true
-        if from[k] != 0
-            u = ts[k]
-            while u != ts[from[k]]
-                w = parents[u, from[k]]
-                link(u, w)
-                u = w
-            end
-        end
-        for l in 1:nt
-            if !intree[l] && dists[ts[l], k] < best[l]
-                best[l], from[l] = dists[ts[l], k], k
-            end
-        end
-    end
-
-    # a spanning tree of h, less the branches that end on a non-terminal
-    tree = Dict{Int, Vector{Int}}(ts[1] => Int[])
-    queue = [ts[1]]
+    queue = copy(ts)
     head = 1
-    while head <= length(queue)
+    @inbounds while head <= length(queue)
         u = queue[head]
         head += 1
-        for w in h[u]
-            haskey(tree, w) && continue
-            tree[w] = [u]
-            push!(tree[u], w)
+        for w in adj[u]
+            nearest[w] == 0 || continue
+            nearest[w], parent[w], dist[w] = nearest[u], u, dist[u] + 1
             push!(queue, w)
         end
     end
-    isterminal = Set(ts)
-    for u in reverse(queue)             # children before parents
-        if length(tree[u]) == 1 && u ∉ isterminal
-            p = only(tree[u])
-            filter!(!=(u), tree[p])
-            delete!(tree, u)
-        end
-    end
 
-    kept = sort!(collect(keys(tree)))
-    result = Graph{V}(names[kept])
-    for u in kept, w in tree[u]
-        u < w && add_edge!(result, names[u], names[w])
+    # An edge between the regions of two terminals closes a path between them. A minimum spanning
+    # tree of the terminals under these paths (Kruskal) is one under shortest-path distance.
+    links = Tuple{Int, Int, Int}[]
+    @inbounds for u in queue, w in adj[u]
+        u < w && nearest[u] != nearest[w] && push!(links, (dist[u] + dist[w] + 1, u, w))
     end
-    return result
+    sort!(links)
+    group = collect(eachindex(ts))
+    function find(k)
+        while group[k] != k
+            k = group[k] = group[group[k]]
+        end
+        return k
+    end
+    # The paths meet only within a region, where they follow its search tree, so they form a tree.
+    tree = Tuple{Int, Int}[]
+    intree = falses(n)
+    intree[ts] .= true
+    missing_links = length(ts) - 1
+    for (_, u, w) in links
+        k, l = find(nearest[u]), find(nearest[w])
+        k == l && continue
+        group[k] = l
+        push!(tree, (u, w))
+        for x in (u, w)
+            while !intree[x]
+                intree[x] = true
+                push!(tree, (x, parent[x]))
+                x = parent[x]
+            end
+        end
+        missing_links -= 1
+        missing_links == 0 && break
+    end
+    missing_links == 0 || throw(ArgumentError("the terminals are not connected"))
+    return add_edges!(Graph{V}(names[findall(intree)]), (Edge{V}(names[u], names[w]) for (u, w) in tree))
 end

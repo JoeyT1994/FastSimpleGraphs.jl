@@ -174,7 +174,8 @@ end
     edge_coloring(g, es)
     edge_coloring(g, es, k)
 
-Group the edges of `g`, or just the edges `es`, into layers of disjoint edges. With no `k`,
+Group the edges of `g`, or just the edges `es`, into layers of disjoint edges. An edge repeated in
+`es`, in either direction, is coloured once. With no `k`,
 use as few layers as found: the largest degree Δ, or else Δ + 1. A bipartite graph always gets
 Δ layers, and for other graphs the result can be one more than the minimum.
 
@@ -204,7 +205,8 @@ function _edge_endpoints(g::Graph, es)
         (i != 0 && j != 0 && _has_edge(g.adj, i, j)) || throw(ArgumentError("edge $e is not in the graph"))
         push!(endpoints, (i, j))
     end
-    return endpoints
+    # a repeat, in either direction, is the same edge
+    return unique!(e -> minmax(e...), endpoints)
 end
 
 function _edge_coloring(g::Graph, endpoints, requested)
@@ -229,24 +231,44 @@ edge is repeated. Returns the layers cut down to the edges `es`, which must all 
 be reused for any subset of its edges.
 """
 function restrict_edge_coloring(g::Graph{V}, layers, es = edges(g)) where {V}
-    active = Set{Edge{V}}(ordered_edge(g, e) for e in es)
-    seen = Set{Edge{V}}()
+    # an edge is known by where it is in the store of the adjacency lists
+    names, adj = g.names, g.adj
+    active, seen = falses(length(adj.store)), falses(length(adj.store))
+    nactive = 0
+    for e in es
+        k = _edge_position(g, e)
+        nactive += !active[k]
+        active[k] = true
+    end
+    layer_of = zeros(Int, nvertices(g))         # the last layer to use each vertex
     result = Vector{Edge{V}}[]
-    for layer in layers
+    for (l, layer) in enumerate(layers)
         kept = Edge{V}[]
-        used = Set{V}()
         for edge in layer
-            u, v = _endpoints(edge)
-            has_edge(g, u, v) || throw(ArgumentError("edge $edge is not in the graph"))
-            e = ordered_edge(g, u, v)
-            e in seen && throw(ArgumentError("repeated edge $edge"))
-            (u in used || v in used) && throw(ArgumentError("the edges within a layer must be disjoint"))
-            push!(seen, e)
-            push!(used, u, v)
-            e in active && push!(kept, e)
+            i, j = minmax(map(v -> _code(g, v), _endpoints(edge))...)
+            k = _edge_position(g, edge)
+            seen[k] && throw(ArgumentError("repeated edge $edge"))
+            (layer_of[i] == l || layer_of[j] == l) && throw(ArgumentError("the edges within a layer must be disjoint"))
+            seen[k] = true
+            layer_of[i] = layer_of[j] = l
+            if active[k]
+                push!(kept, Edge{V}(names[i], names[j]))
+                nactive -= 1
+            end
         end
         isempty(kept) || push!(result, kept)
     end
-    issubset(active, seen) || throw(ArgumentError("the layers leave out some of the edges"))
+    nactive == 0 || throw(ArgumentError("the layers leave out some of the edges"))
     return result
+end
+
+# The place of an edge in the list of its earlier vertex, as a position in the common store.
+function _edge_position(g::Graph, e)
+    i, j = minmax(map(v -> _code(g, v), _endpoints(e))...)
+    if i != 0
+        a = g.adj[i]
+        k = searchsortedfirst(a, j)
+        k <= length(a) && a[k] == j && return a.offset + k
+    end
+    throw(ArgumentError("edge $e is not in the graph"))
 end

@@ -1,22 +1,21 @@
 # Breadth-first search from `s`. `dist` must hold -1 for every vertex on entry; the vertices
 # reached are left in `queue` in order of distance, so `_reset!` can undo the search cheaply.
 function _bfs!(dist::Vector{Int}, queue::Vector{Int}, adj, s::Int)
-    empty!(queue)
-    push!(queue, s)
-    dist[s] = 0
-    head = 1
-    @inbounds while head <= length(queue)
+    resize!(queue, length(adj))
+    @inbounds queue[1] = s
+    @inbounds dist[s] = 0
+    head, tail = 1, 1
+    @inbounds while head <= tail
         u = queue[head]
         head += 1
         d = dist[u] + 1
         for w in adj[u]
-            if dist[w] < 0
-                dist[w] = d
-                push!(queue, w)
-            end
+            dist[w] < 0 || continue
+            dist[w] = d
+            queue[tail += 1] = w
         end
     end
-    return queue
+    return resize!(queue, tail)
 end
 
 function _reset!(dist::Vector{Int}, queue::Vector{Int})
@@ -33,66 +32,97 @@ function _farthest!(dist, queue, adj, s)
     return u
 end
 
-# Label each vertex with the number of its connected component.
-function _component_labels(adj)
-    n = length(adj)
-    label = zeros(Int, n)
-    queue = Int[]
-    ncomponents = 0
-    @inbounds for s in 1:n
-        label[s] == 0 || continue
-        ncomponents += 1
-        label[s] = ncomponents
-        empty!(queue)
-        push!(queue, s)
-        head = 1
-        while head <= length(queue)
-            u = queue[head]
-            head += 1
-            for w in adj[u]
-                if label[w] == 0
-                    label[w] = ncomponents
-                    push!(queue, w)
-                end
-            end
-        end
-    end
-    return label, ncomponents
-end
-
 """
     connected_components(g)
 
 The vertices of each connected component of `g`.
 """
 function connected_components(g::Graph{V}) where {V}
-    label, ncomponents = _component_labels(g.adj)
-    components = [V[] for _ in 1:ncomponents]
-    for (i, c) in enumerate(label)
-        push!(components[c], g.names[i])
+    names, adj = g.names, g.adj
+    n = length(names)
+    label, queue = zeros(Int, n), Vector{Int}(undef, n)
+    components = Vector{V}[]
+    @inbounds for s in 1:n
+        label[s] == 0 || continue
+        c = length(components) + 1
+        label[s] = c
+        queue[1] = s
+        head, tail = 1, 1
+        while head <= tail
+            u = queue[head]
+            head += 1
+            for w in adj[u]
+                label[w] == 0 || continue
+                label[w] = c
+                queue[tail += 1] = w
+            end
+        end
+        # filled below, in the order of the vertices
+        push!(components, sizehint!(V[], tail))
+    end
+    @inbounds for i in 1:n
+        push!(components[label[i]], names[i])
     end
     return components
 end
 
+"""
+    is_connected(g)
+
+Whether every vertex of `g` can be reached from every other. False for a graph with no vertices.
+"""
 function is_connected(g::Graph)
     n = nvertices(g)
     (n == 0 || g.nedges < n - 1) && return false
     return length(_bfs!(fill(-1, n), Int[], g.adj, 1)) == n
 end
 
+"""
+    is_tree(g)
+
+Whether `g` is connected and has no loops.
+"""
 is_tree(g::Graph) = g.nedges == nvertices(g) - 1 && is_connected(g)
 
-# Eccentricity of every vertex, `typemax(Int)` on a disconnected graph.
+# Eccentricity of every vertex, `typemax(Int)` on a disconnected graph. A search from `s` bounds
+# the eccentricity of every other vertex, by `ecc(s) - d` and `d` from below and `ecc(s) + d` from
+# above at distance `d`, and those whose bounds meet need no search of their own (Takes and
+# Kosters). Searching in turn from the vertices of largest upper and smallest lower bound makes
+# this happen soon on most graphs. On a ring it never does.
 function _eccentricities(adj)
     n = length(adj)
-    ecc = Vector{Int}(undef, n)
+    ecc = fill(typemax(Int), n)
+    n == 0 && return ecc
     dist, queue = fill(-1, n), Int[]
-    for s in 1:n
-        _bfs!(dist, queue, adj, s)
-        ecc[s] = length(queue) == n ? dist[last(queue)] : typemax(Int)
-        _reset!(dist, queue)
+    lower, upper = zeros(Int, n), fill(typemax(Int), n)
+    unsettled = collect(1:n)
+    s, take_upper = 1, true
+    while true
+        e = dist[last(_bfs!(dist, queue, adj, s))]
+        length(queue) == n || return ecc
+        ecc[s] = e
+        kept = 0
+        highest, lowest = 0, 0
+        @inbounds for v in unsettled
+            v == s && continue
+            d = dist[v]
+            lower[v] = max(lower[v], e - d, d)
+            upper[v] = min(upper[v], e + d)
+            if lower[v] == upper[v]
+                ecc[v] = lower[v]
+                continue
+            end
+            unsettled[kept += 1] = v
+            (highest == 0 || upper[v] > upper[highest]) && (highest = v)
+            (lowest == 0 || lower[v] < lower[lowest]) && (lowest = v)
+        end
+        kept == 0 && return ecc
+        resize!(unsettled, kept)
+        fill!(dist, -1)
+        s = take_upper ? highest : lowest
+        take_upper = !take_upper
     end
-    return ecc
+    return
 end
 
 """
@@ -113,9 +143,25 @@ The eccentricity of each vertex, in the order of `vertices(g)`.
 """
 eccentricities(g::Graph) = _eccentricities(g.adj)
 
+"""
+    radius(g)
+
+The smallest eccentricity of a vertex, `typemax(Int)` on a disconnected graph.
+"""
 radius(g::Graph) = minimum(_eccentricities(g.adj))
+
+"""
+    diameter(g)
+
+The largest distance between two vertices, `typemax(Int)` on a disconnected graph.
+"""
 diameter(g::Graph) = maximum(_eccentricities(g.adj))
 
+"""
+    periphery(g)
+
+The vertices of largest eccentricity.
+"""
 function periphery(g::Graph)
     ecc = _eccentricities(g.adj)
     return g.names[findall(==(maximum(ecc; init = 0)), ecc)]
@@ -169,10 +215,11 @@ function shortest_path(g::Graph{V}, s, t) where {V}
     # search from t, so that the parents lead from s to t
     parent = zeros(Int, length(adj))
     parent[j] = j
-    queue = [j]
-    head = 1
+    queue = Vector{Int}(undef, length(adj))
+    queue[1] = j
+    head, tail = 1, 1
     found = false
-    @inbounds while head <= length(queue) && !found
+    @inbounds while head <= tail && !found
         u = queue[head]
         head += 1
         for w in adj[u]
@@ -182,7 +229,7 @@ function shortest_path(g::Graph{V}, s, t) where {V}
                     found = true
                     break
                 end
-                push!(queue, w)
+                queue[tail += 1] = w
             end
         end
     end
@@ -228,7 +275,7 @@ end
 
 function _postorder(g::Graph, root)
     n = nvertices(g)
-    order, parent = Int[], zeros(Int, n)
+    order, parent = sizehint!(Int[], n), zeros(Int, n)
     _postorder!(order, parent, zeros(Int, n), Int[], g.adj, vertex_index(g, root))
     return order, parent
 end

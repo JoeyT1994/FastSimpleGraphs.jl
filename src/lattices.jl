@@ -1,26 +1,33 @@
 function _grid(names::Vector, dims::NTuple{N, Int}, periodic::Bool) where {N}
     all(>=(0), dims) || throw(ArgumentError("grid dimensions must be non-negative"))
-    adj = [Int[] for _ in 1:prod(dims)]
-    linear = LinearIndices(dims)
-    stride = 1
-    for d in 1:N
-        len = dims[d]
-        for I in CartesianIndices(dims)
-            i = linear[I]
-            if I[d] < len
-                j = i + stride
-            elseif periodic && len > 2
-                j = i - (len - 1) * stride
-            else
-                continue
-            end
-            push!(adj[i], j)
-            push!(adj[j], i)
+    n = prod(dims)
+    strides = ntuple(d -> prod(k -> dims[k], 1:(d - 1); init = 1), Val(N))
+    slots, store = Vector{Slot}(undef, n), Vector{Int}(undef, 2 * N * n)
+    adj = Adjacency(slots, store, 0)
+    i, next = 0, 1
+    @inbounds for I in CartesianIndices(dims)
+        i += 1
+        first = next
+        # in increasing order, if it were not for the periodic neighbours
+        for d in N:-1:1
+            I[d] > 1 && (store[next] = i - strides[d]; next += 1)
         end
-        stride *= len
+        for d in 1:N
+            I[d] < dims[d] && (store[next] = i + strides[d]; next += 1)
+        end
+        if periodic
+            for d in 1:N
+                dims[d] > 2 || continue
+                wrap = (dims[d] - 1) * strides[d]
+                I[d] == 1 && (store[next] = i + wrap; next += 1)
+                I[d] == dims[d] && (store[next] = i - wrap; next += 1)
+            end
+        end
+        slots[i] = Slot(first, next - first, next - first)
+        periodic && _sort_unique!(adj, i)
     end
-    foreach(sort!, adj)
-    return _from_adjacency(names, adj)
+    resize!(store, next - 1)
+    return _graph(names, adj, (next - 1) >> 1)
 end
 
 """
@@ -81,6 +88,8 @@ function hexagonal_lattice(m::Integer, n::Integer; periodic::Bool = false)
     if periodic && (isodd(n) || m < 2 || n < 2)
         throw(ArgumentError("a periodic hexagonal lattice needs m > 1, n > 1 and n even"))
     end
+    (m < 0 || n < 0) && throw(ArgumentError("lattice dimensions must be non-negative"))
+    (m == 0 || n == 0) && return Graph{Tuple{Int, Int}}()
     vs = [(j, i) for i in cols for j in rows]
     col_edges = [(j, i) => (j + 1, i) for i in cols for j in 1:(M + 1)]
     row_edges = [(j, i) => (j, i + 1) for i in 1:n for j in rows if isodd(i) == isodd(j)]
@@ -115,6 +124,8 @@ function triangular_lattice(m::Integer, n::Integer; periodic::Bool = false)
     if periodic && (n < 5 || m < 3)
         throw(ArgumentError("a periodic triangular lattice needs m > 2 and n > 4"))
     end
+    (m < 0 || n < 0) && throw(ArgumentError("lattice dimensions must be non-negative"))
+    (m == 0 || n == 0) && return Graph{Tuple{Int, Int}}()
     vs = [(j, i) for i in cols for j in rows]
     es = vcat(
         [(j, i) => (j, i + 1) for j in rows for i in 1:N],
@@ -190,6 +201,7 @@ A Penrose rhombus (P3) tiling, deflated `ngenerations` times, filling the decago
 the unit circle. The vertices are named by their (x, y) positions.
 """
 function penrose_tiling(ngenerations::Integer)
+    ngenerations >= 0 || throw(ArgumentError("the number of generations must be non-negative"))
     φ = (1 + sqrt(5)) / 2
     # Robinson triangles (kind, A, B, C): kind 0 halves a thin rhombus, kind 1 a thick one
     triangles = Tuple{Int, ComplexF64, ComplexF64, ComplexF64}[]
@@ -220,7 +232,8 @@ function penrose_tiling(ngenerations::Integer)
         for di in -1:1, dj in -1:1
             haskey(seen, (k[1] + di, k[2] + dj)) && return seen[(k[1] + di, k[2] + dj)]
         end
-        seen[k] = (round(real(z); digits = 8), round(imag(z); digits = 8))
+        # adding zero turns -0.0, which would not be found by looking up 0.0, into 0.0
+        seen[k] = (round(real(z); digits = 8) + 0.0, round(imag(z); digits = 8) + 0.0)
         return seen[k]
     end
     # each triangle contributes its two legs C–A and A–B; the base B–C is the rhombus diagonal
@@ -237,6 +250,7 @@ end
 
 The graph on `vertices` with an edge for every pair in `supports`, a collection of collections
 of vertices. Entries that are not pairs, such as the supports of single-site gates, add no edge.
+A pair with a vertex missing from `vertices` adds that vertex.
 """
 function interaction_graph(supports; vertices = unique(Iterators.flatten(supports)))
     g = Graph(collect(vertices))
