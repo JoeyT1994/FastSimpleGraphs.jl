@@ -336,14 +336,16 @@ struct NeighborList{V} <: AbstractVector{V}
 end
 Base.size(ns::NeighborList) = size(ns.codes)
 Base.IndexStyle(::Type{<:NeighborList}) = IndexLinear()
-# a list held across a modification can also hold codes that are no longer valid
+# A list held across a modification can hold codes that are no longer valid, so the read of the name
+# is checked. The check stays under the `@inbounds` of a caller, such as those inside `collect` and
+# `sum`, as it is not passed on.
 @inline function Base.getindex(ns::NeighborList, k::Int)
     @boundscheck checkbounds(ns, k)
-    return ns.names[_checked(ns.codes, k)]
+    return ns.names[@inbounds ns.codes[k]]
 end
 @inline function Base.iterate(ns::NeighborList, k::Int = 1)
     k <= length(ns.codes) || return nothing
-    return ns.names[_checked(ns.codes, k)], k + 1
+    return ns.names[@inbounds ns.codes[k]], k + 1
 end
 
 """
@@ -362,21 +364,7 @@ end
 The result reads the graph's own storage. As with [`neighbors`](@ref), `collect` it before
 modifying the graph.
 """
-Base.@propagate_inbounds neighbor_indices(g::Graph, i::Integer) = NeighborIndices(g.adj[Int(i)])
-
-struct NeighborIndices <: AbstractVector{Int}
-    codes::Codes
-end
-Base.size(is::NeighborIndices) = size(is.codes)
-Base.IndexStyle(::Type{NeighborIndices}) = IndexLinear()
-@inline function Base.getindex(is::NeighborIndices, k::Int)
-    @boundscheck checkbounds(is, k)
-    return _checked(is.codes, k)
-end
-@inline function Base.iterate(is::NeighborIndices, k::Int = 1)
-    k <= length(is.codes) || return nothing
-    return _checked(is.codes, k), k + 1
-end
+Base.@propagate_inbounds neighbor_indices(g::Graph, i::Integer) = g.adj[Int(i)]
 
 """
     degree(g, v)
@@ -569,7 +557,7 @@ function _add_ends!(g::Graph, ends::Vector{Int})
         room[i] += 1
     end
     # with no edges yet, the lists can be laid out in order
-    g.nedges == 0 && (empty!(adj.store); fill!(adj.slots, Slot(1, 0, 0)); adj.unused = 0)
+    g.nedges == 0 && (fill!(adj.slots, Slot(1, 0, 0)); adj.used = adj.unused = 0)
     touched = findall(!=(0), room)
     for i in touched
         needed = adj.slots[i].len + room[i]
@@ -733,7 +721,7 @@ function _induced(names::Vector{V}, adj, kept::Vector{Int}, position::Vector{Int
         slots[k] = Slot(first, next - first, next - first)
         _sort_unique!(induced, k)
     end
-    resize!(store, next - 1)
+    _trim!(induced, next - 1)
     @inbounds for i in kept
         position[i] = 0
     end

@@ -181,7 +181,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         # no two lists share storage, and the unused rest is accounted for
         owned = Int[k for s in g.adj.slots for k in s.first:(s.first + s.cap - 1)]
         (allunique(owned) && all(in(eachindex(g.adj.store)), owned)) || return false
-        length(g.adj.store) == length(owned) + g.adj.unused || return false
+        g.adj.used == length(owned) + g.adj.unused <= length(g.adj.store) || return false
         # one index is in use, and holds exactly the vertices
         d = g.dense
         (d.active ? isempty(g.codes) && count(!=(0), d.table) == nvertices(g) : length(g.codes) == nvertices(g)) || return false
@@ -244,7 +244,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
             for step in 1:600
                 r = rand(rng)
                 u, v = rand(rng, names), rand(rng, names)
-                unused = g.adj.unused
+                unused, room = g.adj.unused, length(g.adj.store)
                 if r < 0.45
                     u == v || (add_edge!(g, u, v); push!(reference, Set((u, v))))
                 elseif r < 0.6
@@ -259,10 +259,12 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
                     filter!(e -> !(u in e), reference)
                 end
                 repacked |= g.adj.unused < unused
+                @test length(g.adj.store) >= room       # lists that are still held stay inside it
                 @test is_consistent(g) && nedges(g) == length(reference)
                 @test all(e -> has_edge(g, e...), reference)
             end
             @test repacked && copy(g) == g && is_consistent(copy(g))
+            @test length(copy(g).adj.store) == g.adj.used
         end
         hub = Graph(vcat(0, shuffle(rng, 1:300)), [0 => i for i in shuffle(rng, 1:300)])
         @test is_consistent(hub) && degree(hub, 0) == 300 && has_edge(hub, 299, 0) && !has_edge(hub, 1, 2)
@@ -274,22 +276,24 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test neighbor_allocations(hub, 0) == 0
 
         # A view held while the graph is modified may be out of date, but must not read outside the
-        # graph's storage. `Pkg.test` checks all bounds, so only a run of this file with plain
-        # `julia --project` shows that the views check their own.
+        # graph's storage, even once that has been packed or laid out anew
         g = Graph(string.(1:200), [string(i) => string(j) for i in 1:200 for j in (i + 1):min(i + 6, 200)])
         held, indices = neighbors(g, "200"), neighbor_indices(g, 200)
         @test held == string.(194:199) && indices == 194:199
         remove_vertices!(g, string.(1:190))
         add_edges!(g, [string(i) => "n$j" for i in 191:198 for j in 1:40])
-        @test indices.codes.offset >= length(g.adj.store)       # it has been packed
-        for read in (collect, first, last, a -> a[1], a -> (@inbounds a[1]), a -> [x for x in a], a -> maximum(length, a))
+        @test g.adj.used <= indices.offset < indices.offset + length(indices) <= length(g.adj.store)
+        remove_edges!(g, edges(g))
+        add_edges!(g, [string(i) => "n$j" for i in 191:198 for j in 1:3])
+        @test is_consistent(g) && indices.offset + length(indices) <= length(g.adj.store)
+        # Nor may it read names that the graph no longer has. `Pkg.test` checks all bounds, so only a
+        # run of this file with plain `julia --project` shows that the view checks its own.
+        g = chain(50)
+        held = neighbors(g, 49)
+        foreach(v -> remove_vertex!(g, v), 50:-1:3)
+        for read in (collect, first, a -> a[1], a -> (@inbounds a[1]), a -> [x for x in a], sum)
             @test_throws BoundsError read(held)
-            @test_throws BoundsError read(indices)
         end
-        @test_throws BoundsError sum(indices)
-        # nor names the graph no longer has
-        stale = FastSimpleGraphs.NeighborList(chain(50).names, FastSimpleGraphs.Codes([51], 0, 1))
-        @test_throws BoundsError collect(stale)
         # the loop the documentation recommends
         g = grid((3, 3))
         foreach(w -> remove_edge!(g, (2, 2), w), collect(neighbors(g, (2, 2))))

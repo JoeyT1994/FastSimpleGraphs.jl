@@ -37,16 +37,16 @@ All but Graphs.jl are addressing their vertices by `(i, j)` name here. Graphs.jl
 
 | | Graphs.jl | NamedGraphs.jl | SimpleGraphs.jl | FastSimpleGraphs.jl |
 |---|---|---|---|---|
-| Shortest path, corner to corner | 21 (2.8×) | 33 (4.3×) | 506 (66×) | 7.7 |
-| Eccentricity of a vertex | 18 (2.5×) | 17 (2.4×) | 553 (79×) | 7.0 |
-| Steiner tree, 3 terminals | 760 (26×) | 104 (3.6×) | – | 29 |
-| Centre of a spanning tree | 47 (3.0×) | 46 (3.0×) | 1,450 (94×) | 15 |
-| Induced subgraph, 400 vertices | 68 (4.0×) | 34 (2.0×) | 243 (14×) | 17 |
-| Connected components | 31 (2.8×) | 32 (2.9×) | 469 (43×) | 11 |
-| Build the grid | 114 (11×) | 156 (15×) | 7,590 (736×) | 10 |
-| Copy | 24 (5.5×) | 37 (8.5×) | 278 (63×) | 4.4 |
-| `has_edge` on every edge | 13 (0.7×) | 65 (3.7×) | 47 (2.6×) | 18 |
-| `neighbors` of every vertex | 3.4 (0.3×) | 18 (1.4×) | 203 (16×) | 13 |
+| Shortest path, corner to corner | 21 (2.9×) | 33 (4.4×) | 493 (67×) | 7.4 |
+| Eccentricity of a vertex | 17 (2.4×) | 16 (2.3×) | 550 (76×) | 7.2 |
+| Steiner tree, 3 terminals | 734 (25×) | 99 (3.3×) | – | 30 |
+| Centre of a spanning tree | 44 (3.0×) | 44 (3.0×) | 1,420 (95×) | 15 |
+| Induced subgraph, 400 vertices | 74 (4.2×) | 34 (1.9×) | 244 (14×) | 18 |
+| Connected components | 31 (2.9×) | 32 (3.0×) | 466 (44×) | 11 |
+| Build the grid | 121 (14×) | 156 (18×) | 7,560 (859×) | 8.8 |
+| Copy | 24 (5.7×) | 37 (8.8×) | 281 (67×) | 4.2 |
+| `has_edge` on every edge | 14 (0.8×) | 64 (3.6×) | 48 (2.7×) | 18 |
+| `neighbors` of every vertex | 3.4 (0.4×) | 18 (2.2×) | 192 (24×) | 8.2 |
 
 [benchmark/compare.jl](benchmark/compare.jl) makes this table.
 [benchmark/run.jl](benchmark/run.jl) times these and the other operations that tensor network
@@ -56,7 +56,7 @@ The path, eccentricity and centre rows compare like with like: breadth-first sea
 weights, in every package. For Graphs.jl and NamedGraphs.jl that takes a few lines on top of
 `bfs_parents` and `gdistances`, which are in the benchmark, and so does the centre for
 SimpleGraphs.jl. The functions that Graphs.jl has for these, `a_star`, `eccentricity` and `center`,
-allow for weights and take 217, 222 and 345,000 μs. Its Steiner tree allows for weights too, and is
+allow for weights and take 216, 219 and 340,000 μs. Its Steiner tree allows for weights too, and is
 timed as it is.
 
 Much of what remains should be down to the storage: the neighbours of all the vertices lie in one
