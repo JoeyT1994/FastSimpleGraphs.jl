@@ -843,6 +843,16 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test_throws ArgumentError planar_embedding(crossed)
         @test_throws ArgumentError planar_embedding(Graph([(1, 1), (5, 5)]))
         @test_throws ArgumentError planar_embedding(chain(3))
+        # a vertex inside an edge, and a crossing of edges that cover many cells
+        @test_throws ArgumentError planar_embedding(Graph([(0, 0), (2, 0), (1, 0)], [(0, 0) => (2, 0), (2, 0) => (1, 0)]))
+        zigzag = [(i, 10 * iseven(i)) for i in 0:9]
+        far = Graph(zigzag, [zigzag[i] => zigzag[i + 1] for i in 1:9])
+        @test isempty(faces(planar_embedding(far)))
+        @test_throws ArgumentError planar_embedding(add_edge(far, (0, 10), (9, 5)))
+        # a drawing much wider than it has edges, whose cells do not fit in an array
+        diagonal = [(i, i) for i in 0:10^4]
+        e = planar_embedding(Graph(diagonal, [diagonal[i] => diagonal[i + 1] for i in 1:10^4]))
+        @test isempty(faces(e)) && length(outer_face(e)) == 2 * 10^4
         named = planar_embedding(ring(4); positions = Dict(1 => (0, 0), 2 => (1, 0), 3 => (1, 1), 4 => (0, 1)))
         @test faces(named) == [[1, 2, 3, 4]] || length(only(faces(named))) == 4
     end
