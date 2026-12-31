@@ -613,6 +613,18 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test_throws ArgumentError edge_coloring(petersen(), 3)
         @test_throws ArgumentError edge_coloring(complete(5), 4)
         @test is_proper_coloring(petersen(), edge_coloring(petersen(), 4))
+        # Each component is searched by itself: together, these would take hours
+        union_of(gs) = foldl(gs; init = Graph{Tuple{Int, Int}}()) do g, h
+            k = nvertices(g)
+            add_edges!(add_vertices!(g, [(k, v) for v in vertices(h)]), [(k, src(e)) => (k, dst(e)) for e in edges(h)])
+        end
+        many = fill(complete(4), 20)
+        layers = edge_coloring(union_of(many), 3)
+        @test length(layers) == 3 && is_proper_coloring(union_of(many), layers)
+        for h in (petersen(), complete(3))
+            @test_throws ArgumentError edge_coloring(union_of([many; h]), maxdegree(h))
+        end
+        @test_throws ArgumentError edge_coloring(union_of([complete(9), fill(chain(2), 9)...]), 8)
 
         bonds = [Edge((2, 1), (1, 1)), Edge((1, 1), (1, 2)), Edge((3, 3), (3, 4))]
         layers = edge_coloring(g, bonds)
@@ -625,7 +637,8 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         for g in [others; bipartite]
             endpoints = [(vertex_index(g, src(e)), vertex_index(g, dst(e))) for e in edges(g)]
             k = maxdegree(g) + 1
-            for table in (FastSimpleGraphs._color_misra_gries(endpoints, nvertices(g), k), FastSimpleGraphs._color_exhaustively(endpoints, nvertices(g), k))
+            for f in (FastSimpleGraphs._color_misra_gries, FastSimpleGraphs._color_exhaustively, FastSimpleGraphs._color_by_component)
+                table = f(endpoints, nvertices(g), k)
                 colors = [FastSimpleGraphs._edge_color(table, u, v, k) for (u, v) in endpoints]
                 @test all(>(0), colors)
                 @test all(allunique(colors[i] for i in eachindex(endpoints) if w in endpoints[i]) for w in 1:nvertices(g))
