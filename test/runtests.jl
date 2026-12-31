@@ -272,6 +272,28 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test_throws BoundsError neighbors(chain(3), 2)[3]
         @test_throws BoundsError neighbor_indices(chain(3), 2)[0]
         @test neighbor_allocations(hub, 0) == 0
+
+        # A view held while the graph is modified may be out of date, but must not read outside the
+        # graph's storage. `Pkg.test` checks all bounds, so only a run of this file with plain
+        # `julia --project` shows that the views check their own.
+        g = Graph(string.(1:200), [string(i) => string(j) for i in 1:200 for j in (i + 1):min(i + 6, 200)])
+        held, indices = neighbors(g, "200"), neighbor_indices(g, 200)
+        @test held == string.(194:199) && indices == 194:199
+        remove_vertices!(g, string.(1:190))
+        add_edges!(g, [string(i) => "n$j" for i in 191:198 for j in 1:40])
+        @test indices.codes.offset >= length(g.adj.store)       # it has been packed
+        for read in (collect, first, last, a -> a[1], a -> (@inbounds a[1]), a -> [x for x in a], a -> maximum(length, a))
+            @test_throws BoundsError read(held)
+            @test_throws BoundsError read(indices)
+        end
+        @test_throws BoundsError sum(indices)
+        # nor names the graph no longer has
+        stale = FastSimpleGraphs.NeighborList(chain(50).names, FastSimpleGraphs.Codes([51], 0, 1))
+        @test_throws BoundsError collect(stale)
+        # the loop the documentation recommends
+        g = grid((3, 3))
+        foreach(w -> remove_edge!(g, (2, 2), w), collect(neighbors(g, (2, 2))))
+        @test degree(g, (2, 2)) == 0
     end
 
     @testset "hashing and broadcasting" begin

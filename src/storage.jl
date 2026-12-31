@@ -24,11 +24,16 @@ end
 Adjacency() = Adjacency(Slot[], Int[], 0)
 
 # One list, as a read-only vector. It is cheaper to make and to loop over than a `SubArray`.
+# It does not check its reads of the store, so it must not leave the package: see `_checked`.
 struct Codes <: AbstractVector{Int}
     store::Vector{Int}
     offset::Int
     len::Int
 end
+# The `k`th entry, for the views handed to users. One that is held while the graph is modified can
+# end up beyond the store, which shrinks when it is packed. The check stays under the `@inbounds`
+# of a caller, such as those inside `collect` and `sum`, as it is not passed on to the store.
+@inline _checked(a::Codes, k::Int) = a.store[a.offset + k]
 Base.size(a::Codes) = (a.len,)
 Base.IndexStyle(::Type{Codes}) = IndexLinear()
 @inline function Base.getindex(a::Codes, k::Int)
