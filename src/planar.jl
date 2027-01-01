@@ -78,7 +78,14 @@ function planar_embedding(g::AbstractGraph{V}; positions = nothing) where {V}
     _check_drawing(names, adj, pos)
     # The work is done on vertex positions in the graph and on darts numbered 1:2E, the darts
     # out of vertex i being offset[i] .+ (1:degree), counterclockwise.
-    rotation = [sort(a; by = j -> atan(pos[j][2] - pos[i][2], pos[j][1] - pos[i][1])) for (i, a) in enumerate(adj)]
+    angles = Tuple{Float64, Int}[]
+    rotation = map(1:n) do i
+        empty!(angles)
+        for j in adj[i]
+            push!(angles, (atan(pos[j][2] - pos[i][2], pos[j][1] - pos[i][1]), j))
+        end
+        return map(last, sort!(angles))
+    end
     offset = zeros(Int, n)
     for i in 2:n
         offset[i] = offset[i - 1] + length(rotation[i - 1])
@@ -142,6 +149,48 @@ orientation(p, q, r) = (q[1] - p[1]) * (r[2] - p[2]) - (q[2] - p[2]) * (r[1] - p
 # r on the closed segment p–q (assumes collinear)
 on_segment(p, q, r) = min(p[1], q[1]) <= r[1] <= max(p[1], q[1]) && min(p[2], q[2]) <= r[2] <= max(p[2], q[2])
 
+# Items sorted into buckets by the cells of a grid that they lie in, given for each as the ranges of
+# its columns and rows. Bucket `b` holds `items[start[b]:(start[b + 1] - 1)]`. The number of buckets
+# is a power of two, and the cells are numbered row by row, modulo that. A drawing can be far wider
+# than it has edges, with more cells than there is room for. Several then share a bucket, and an
+# arbitrary stride spreads them out.
+struct Buckets
+    start::Vector{Int}
+    items::Vector{Int}
+    stride::Int
+end
+@inline _bucket(i::Int, j::Int, stride::Int, nbuckets::Int) = ((i + stride * j) & (nbuckets - 1)) + 1
+function Buckets(ranges::Vector{NTuple{2, UnitRange{Int}}}, (width, height)::NTuple{2, Int})
+    nbuckets = nextpow(2, max(1, sum(((is, js),) -> length(is) * length(js), ranges; init = 0)))
+    stride = widemul(width, height) <= nbuckets ? width : 0x9e3779b97f4a7c15 % Int
+    start = zeros(Int, nbuckets + 1)
+    @inbounds for (is, js) in ranges, j in js, i in is
+        start[_bucket(i, j, stride, nbuckets)] += 1
+    end
+    # each to the end of its bucket, and then back to the start as the bucket is filled
+    @inbounds for b in 1:nbuckets
+        start[b + 1] += start[b]
+    end
+    items = Vector{Int}(undef, start[end])
+    start[end] += 1
+    @inbounds for k in reverse(eachindex(ranges))
+        is, js = ranges[k]
+        for j in js, i in is
+            b = _bucket(i, j, stride, nbuckets)
+            items[start[b]] = k
+            start[b] -= 1
+        end
+    end
+    @inbounds for b in 1:nbuckets
+        start[b] += 1
+    end
+    return Buckets(start, items, stride)
+end
+@inline function _in_cell(b::Buckets, i::Int, j::Int)
+    k = _bucket(i, j, b.stride, length(b.start) - 1)
+    return @inbounds view(b.items, b.start[k]:(b.start[k + 1] - 1))
+end
+
 # Planarity of the straight-line drawing: distinct points, no vertex inside an edge, no two edges
 # crossing. Edges are bucketed on a uniform grid of cells about one typical edge length wide, so
 # only nearby pairs are tested.
@@ -151,30 +200,24 @@ function _check_drawing(names, adj, pos)
     isempty(es) && return nothing
     len(e) = hypot(pos[e[1]][1] - pos[e[2]][1], pos[e[1]][2] - pos[e[2]][2])
     h = max(sum(len, es) / length(es), eps())
-    cell(p) = (floor(Int, p[1] / h), floor(Int, p[2] / h))
-    function cells(p, q)
-        (i1, j1), (i2, j2) = cell(p), cell(q)
-        return Iterators.product(min(i1, i2):max(i1, i2), min(j1, j2):max(j1, j2))
+    cells = [(floor(Int, p[1] / h), floor(Int, p[2] / h)) for p in pos]
+    covered = map(es) do (a, b)
+        (i1, j1), (i2, j2) = cells[a], cells[b]
+        return min(i1, i2):max(i1, i2), min(j1, j2):max(j1, j2)
     end
-    edges_in = Dict{Tuple{Int, Int}, Vector{Int}}()
-    for (k, (a, b)) in enumerate(es), c in cells(pos[a], pos[b])
-        push!(get!(() -> Int[], edges_in, c), k)
-    end
-    vertices_in = Dict{Tuple{Int, Int}, Vector{Int}}()
-    for v in eachindex(pos)
-        push!(get!(() -> Int[], vertices_in, cell(pos[v])), v)
-    end
-    none = Int[]
+    box = map(f -> (((lo, hi),) -> hi - lo + 1)(extrema(f, cells)), (first, last))
+    edges_in, vertices_in = Buckets(covered, box), Buckets([(i:i, j:j) for (i, j) in cells], box)
     for (k, (a, b)) in enumerate(es)
         p, q = pos[a], pos[b]
-        for c in cells(p, q)
-            for v in get(vertices_in, c, none)
+        is, js = covered[k]
+        for j in js, i in is
+            for v in _in_cell(vertices_in, i, j)
                 (v == a || v == b) && continue
                 r = pos[v]
                 iszero(orientation(p, q, r)) && on_segment(p, q, r) && throw(ArgumentError(
                     "planar_embedding: vertex $(names[v]) lies on the edge $(names[a]) – $(names[b])"))
             end
-            for k2 in get(edges_in, c, none)
+            for k2 in _in_cell(edges_in, i, j)
                 k2 <= k && continue
                 c2, d2 = es[k2]
                 (c2 == a || c2 == b || d2 == a || d2 == b) && continue      # edges sharing an endpoint

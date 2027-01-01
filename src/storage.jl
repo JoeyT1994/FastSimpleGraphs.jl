@@ -16,12 +16,23 @@ end
 # The sorted neighbour codes of every vertex, in one vector, so that a search runs through memory
 # in order and copying a graph copies a few vectors. A list that outgrows its slot moves to the
 # end of the store, with twice the room, and the store is packed again once half of it is unused.
+# The store itself never gets shorter, even then: only a copy gives the memory back. A list that is
+# read after the graph was modified may so be out of date, but is never outside the store.
 mutable struct Adjacency <: AbstractVector{AbstractVector{Int}}
     const slots::Vector{Slot}
     const store::Vector{Int}
-    unused::Int                 # entries of the store in no slot
+    used::Int                   # the slots lie in the first so many entries of the store
+    unused::Int                 # how many of those are in no slot
 end
+Adjacency(slots, store, unused) = Adjacency(slots, store, length(store), unused)
 Adjacency() = Adjacency(Slot[], Int[], 0)
+
+# Cut off the store of lists that were just made, and that nothing else can be reading yet.
+function _trim!(adj::Adjacency, used::Int)
+    resize!(adj.store, used)
+    adj.used = used
+    return adj
+end
 
 # One list, as a read-only vector. It is cheaper to make and to loop over than a `SubArray`.
 struct Codes <: AbstractVector{Int}
@@ -35,7 +46,7 @@ Base.IndexStyle(::Type{Codes}) = IndexLinear()
     @boundscheck checkbounds(a, k)
     return @inbounds a.store[a.offset + k]
 end
-# a list never reaches beyond the store
+# a list never reaches beyond the store, which does not shrink
 @inline function Base.iterate(a::Codes, k::Int = 1)
     k <= a.len || return nothing
     return (@inbounds a.store[a.offset + k]), k + 1
@@ -57,12 +68,12 @@ Base.eltype(::Type{Adjacency}) = Codes
     slot = @inbounds adj.slots[i]
     return Codes(adj.store, slot.first - 1, Int(slot.len))
 end
-Base.copy(adj::Adjacency) = Adjacency(copy(adj.slots), copy(adj.store), adj.unused)
+Base.copy(adj::Adjacency) = Adjacency(copy(adj.slots), adj.store[1:adj.used], adj.unused)
 
 # Empty lists with the same room as those of `adj`.
 function _empty_like(adj::Adjacency)
     slots = [Slot(s.first, 0, s.cap) for s in adj.slots]
-    return Adjacency(slots, Vector{Int}(undef, length(adj.store)), adj.unused)
+    return Adjacency(slots, Vector{Int}(undef, adj.used), adj.unused)
 end
 
 # The adjacency lists of `n` vertices joined by the edges `ends`, given as the codes of both ends
@@ -138,33 +149,32 @@ end
 
 # Give list `i` room for `cap` entries, which is more than it has.
 @noinline function _reserve!(adj::Adjacency, i::Int, cap::Int)
-    adj.unused > length(adj.store) >> 1 + 64 && _compact!(adj)
+    adj.unused > adj.used >> 1 + 64 && _compact!(adj)
     slots, store = adj.slots, adj.store
     slot = slots[i]
-    if slot.cap > 0 && slot.first + slot.cap - 1 == length(store)
-        resize!(store, slot.first + cap - 1)            # the last one can grow where it is
-        slots[i] = Slot(slot.first, slot.len, cap)
-    else
-        first = length(store) + 1
-        resize!(store, length(store) + cap)
+    # the last one can grow where it is
+    at_end = slot.cap > 0 && slot.first + slot.cap - 1 == adj.used
+    first = at_end ? slot.first : adj.used + 1
+    adj.used = first + cap - 1
+    adj.used > length(store) && resize!(store, adj.used)
+    if !at_end
         copyto!(store, first, store, slot.first, Int(slot.len))
-        slots[i] = Slot(first, slot.len, cap)
         adj.unused += slot.cap
     end
+    slots[i] = Slot(first, slot.len, cap)
     return adj
 end
 
 function _compact!(adj::Adjacency)
     slots, store = adj.slots, adj.store
-    old = copy(store)
+    old = store[1:adj.used]
     next = 1
     for (i, slot) in enumerate(slots)
         copyto!(store, next, old, slot.first, Int(slot.len))
         slots[i] = Slot(next, slot.len, slot.cap)       # the room may have just been reserved
         next += slot.cap
     end
-    resize!(store, next - 1)
-    adj.unused = 0
+    adj.used, adj.unused = next - 1, 0
     return adj
 end
 

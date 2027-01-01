@@ -26,7 +26,7 @@ function _grid(names::Vector, dims::NTuple{N, Int}, periodic::Bool) where {N}
         slots[i] = Slot(first, next - first, next - first)
         periodic && _sort_unique!(adj, i)
     end
-    resize!(store, next - 1)
+    _trim!(adj, next - 1)
     return _graph(names, adj, (next - 1) >> 1)
 end
 

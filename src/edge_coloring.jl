@@ -144,6 +144,51 @@ function _color_exhaustively!(table, endpoints, k)
     return solve(length(endpoints), 0) ? table : nothing
 end
 
+# The edges of each connected component, in the order given.
+function _edge_components(endpoints, n)
+    group = collect(1:n)
+    function find(v)
+        while group[v] != v
+            v = group[v] = group[group[v]]
+        end
+        return v
+    end
+    for (u, v) in endpoints
+        group[find(u)] = find(v)
+    end
+    number = zeros(Int, n)
+    components = Vector{Tuple{Int, Int}}[]
+    for e in endpoints
+        r = find(e[1])
+        number[r] == 0 && (push!(components, Tuple{Int, Int}[]); number[r] = length(components))
+        push!(components[number[r]], e)
+    end
+    return components
+end
+
+# Exhaustive search on each connected component by itself. Searched as one graph, every colouring of
+# one component would be tried against every colouring of the others. Those that have a colouring by
+# exchange need no search.
+function _color_by_component(endpoints, n, k)
+    table = _color_table(k, n)
+    # the components with fewest edges first, as they are the quickest to rule out
+    for component in sort!(_edge_components(endpoints, n); by = length)
+        # a colour covers at most half of its vertices
+        length(component) <= k * (length(unique(Iterators.flatten(component))) >> 1) || return nothing
+        orders = (eachindex(component), reverse(eachindex(component)))
+        any(orders) do order
+            isnothing(_color_by_exchange!(table, component, order, k)) || return true
+            for (u, v) in component, c in 1:k       # wipe the failed attempt
+                _reach!(table, c, u, 0)
+                _reach!(table, c, v, 0)
+            end
+            return false
+        end && continue
+        isnothing(_color_exhaustively!(table, component, k)) && return nothing
+    end
+    return table
+end
+
 function _color_edges(endpoints::Vector{Tuple{Int, Int}}, n::Int, requested)
     degrees = zeros(Int, n)
     for (u, v) in endpoints
@@ -163,7 +208,7 @@ function _color_edges(endpoints::Vector{Tuple{Int, Int}}, n::Int, requested)
         isnothing(table) || return table, k
     end
     table = isnothing(requested) ? _color_misra_gries(endpoints, n, upper) : nothing
-    isnothing(table) && (table = _color_exhaustively(endpoints, n, upper))
+    isnothing(table) && (table = _color_by_component(endpoints, n, upper))
     isnothing(table) && throw(ArgumentError("this graph is not $upper-edge colorable"))
     return table, upper
 end
@@ -180,7 +225,7 @@ use as few layers as found: the largest degree Δ, or else Δ + 1. A bipartite g
 Δ layers, and for other graphs the result can be one more than the minimum.
 
 Pass `k` for exactly `k` layers, some of which may be empty. If the fast methods find no such
-colouring, an exhaustive search finds one or reports that there is none.
+colouring, an exhaustive search of each connected component finds one or reports that there is none.
 """
 edge_coloring(g::Graph) = _edge_coloring(g, _edge_endpoints(g), nothing)
 edge_coloring(g::Graph, k::Integer) = _edge_coloring(g, _edge_endpoints(g), Int(k))

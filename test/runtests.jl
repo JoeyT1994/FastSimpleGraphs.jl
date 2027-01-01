@@ -181,7 +181,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         # no two lists share storage, and the unused rest is accounted for
         owned = Int[k for s in g.adj.slots for k in s.first:(s.first + s.cap - 1)]
         (allunique(owned) && all(in(eachindex(g.adj.store)), owned)) || return false
-        length(g.adj.store) == length(owned) + g.adj.unused || return false
+        g.adj.used == length(owned) + g.adj.unused <= length(g.adj.store) || return false
         # one index is in use, and holds exactly the vertices
         d = g.dense
         (d.active ? isempty(g.codes) && count(!=(0), d.table) == nvertices(g) : length(g.codes) == nvertices(g)) || return false
@@ -244,7 +244,7 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
             for step in 1:600
                 r = rand(rng)
                 u, v = rand(rng, names), rand(rng, names)
-                unused = g.adj.unused
+                unused, room = g.adj.unused, length(g.adj.store)
                 if r < 0.45
                     u == v || (add_edge!(g, u, v); push!(reference, Set((u, v))))
                 elseif r < 0.6
@@ -259,10 +259,12 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
                     filter!(e -> !(u in e), reference)
                 end
                 repacked |= g.adj.unused < unused
+                @test length(g.adj.store) >= room       # lists that are still held stay inside it
                 @test is_consistent(g) && nedges(g) == length(reference)
                 @test all(e -> has_edge(g, e...), reference)
             end
             @test repacked && copy(g) == g && is_consistent(copy(g))
+            @test length(copy(g).adj.store) == g.adj.used
         end
         hub = Graph(vcat(0, shuffle(rng, 1:300)), [0 => i for i in shuffle(rng, 1:300)])
         @test is_consistent(hub) && degree(hub, 0) == 300 && has_edge(hub, 299, 0) && !has_edge(hub, 1, 2)
@@ -272,6 +274,30 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test_throws BoundsError neighbors(chain(3), 2)[3]
         @test_throws BoundsError neighbor_indices(chain(3), 2)[0]
         @test neighbor_allocations(hub, 0) == 0
+
+        # A view held while the graph is modified may be out of date, but must not read outside the
+        # graph's storage, even once that has been packed or laid out anew
+        g = Graph(string.(1:200), [string(i) => string(j) for i in 1:200 for j in (i + 1):min(i + 6, 200)])
+        held, indices = neighbors(g, "200"), neighbor_indices(g, 200)
+        @test held == string.(194:199) && indices == 194:199
+        remove_vertices!(g, string.(1:190))
+        add_edges!(g, [string(i) => "n$j" for i in 191:198 for j in 1:40])
+        @test g.adj.used <= indices.offset < indices.offset + length(indices) <= length(g.adj.store)
+        remove_edges!(g, edges(g))
+        add_edges!(g, [string(i) => "n$j" for i in 191:198 for j in 1:3])
+        @test is_consistent(g) && indices.offset + length(indices) <= length(g.adj.store)
+        # Nor may it read names that the graph no longer has. `Pkg.test` checks all bounds, so only a
+        # run of this file with plain `julia --project` shows that the view checks its own.
+        g = chain(50)
+        held = neighbors(g, 49)
+        foreach(v -> remove_vertex!(g, v), 50:-1:3)
+        for read in (collect, first, a -> a[1], a -> (@inbounds a[1]), a -> [x for x in a], sum)
+            @test_throws BoundsError read(held)
+        end
+        # the loop the documentation recommends
+        g = grid((3, 3))
+        foreach(w -> remove_edge!(g, (2, 2), w), collect(neighbors(g, (2, 2))))
+        @test degree(g, (2, 2)) == 0
     end
 
     @testset "hashing and broadcasting" begin
@@ -587,6 +613,18 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test_throws ArgumentError edge_coloring(petersen(), 3)
         @test_throws ArgumentError edge_coloring(complete(5), 4)
         @test is_proper_coloring(petersen(), edge_coloring(petersen(), 4))
+        # Each component is searched by itself: together, these would take hours
+        union_of(gs) = foldl(gs; init = Graph{Tuple{Int, Int}}()) do g, h
+            k = nvertices(g)
+            add_edges!(add_vertices!(g, [(k, v) for v in vertices(h)]), [(k, src(e)) => (k, dst(e)) for e in edges(h)])
+        end
+        many = fill(complete(4), 20)
+        layers = edge_coloring(union_of(many), 3)
+        @test length(layers) == 3 && is_proper_coloring(union_of(many), layers)
+        for h in (petersen(), complete(3))
+            @test_throws ArgumentError edge_coloring(union_of([many; h]), maxdegree(h))
+        end
+        @test_throws ArgumentError edge_coloring(union_of([complete(9), fill(chain(2), 9)...]), 8)
 
         bonds = [Edge((2, 1), (1, 1)), Edge((1, 1), (1, 2)), Edge((3, 3), (3, 4))]
         layers = edge_coloring(g, bonds)
@@ -599,7 +637,8 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         for g in [others; bipartite]
             endpoints = [(vertex_index(g, src(e)), vertex_index(g, dst(e))) for e in edges(g)]
             k = maxdegree(g) + 1
-            for table in (FastSimpleGraphs._color_misra_gries(endpoints, nvertices(g), k), FastSimpleGraphs._color_exhaustively(endpoints, nvertices(g), k))
+            for f in (FastSimpleGraphs._color_misra_gries, FastSimpleGraphs._color_exhaustively, FastSimpleGraphs._color_by_component)
+                table = f(endpoints, nvertices(g), k)
                 colors = [FastSimpleGraphs._edge_color(table, u, v, k) for (u, v) in endpoints]
                 @test all(>(0), colors)
                 @test all(allunique(colors[i] for i in eachindex(endpoints) if w in endpoints[i]) for w in 1:nvertices(g))
@@ -804,6 +843,16 @@ complete(n) = Graph(1:n, [i => j for i in 1:n for j in (i + 1):n])
         @test_throws ArgumentError planar_embedding(crossed)
         @test_throws ArgumentError planar_embedding(Graph([(1, 1), (5, 5)]))
         @test_throws ArgumentError planar_embedding(chain(3))
+        # a vertex inside an edge, and a crossing of edges that cover many cells
+        @test_throws ArgumentError planar_embedding(Graph([(0, 0), (2, 0), (1, 0)], [(0, 0) => (2, 0), (2, 0) => (1, 0)]))
+        zigzag = [(i, 10 * iseven(i)) for i in 0:9]
+        far = Graph(zigzag, [zigzag[i] => zigzag[i + 1] for i in 1:9])
+        @test isempty(faces(planar_embedding(far)))
+        @test_throws ArgumentError planar_embedding(add_edge(far, (0, 10), (9, 5)))
+        # a drawing much wider than it has edges, whose cells do not fit in an array
+        diagonal = [(i, i) for i in 0:10^4]
+        e = planar_embedding(Graph(diagonal, [diagonal[i] => diagonal[i + 1] for i in 1:10^4]))
+        @test isempty(faces(e)) && length(outer_face(e)) == 2 * 10^4
         named = planar_embedding(ring(4); positions = Dict(1 => (0, 0), 2 => (1, 0), 3 => (1, 1), 4 => (0, 1)))
         @test faces(named) == [[1, 2, 3, 4]] || length(only(faces(named))) == 4
     end
